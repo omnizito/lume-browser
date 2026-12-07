@@ -1,0 +1,2 @@
+*.sh text eol=lf
+/linux/AppRun text eol=lf

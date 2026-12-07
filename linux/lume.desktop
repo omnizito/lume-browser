@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Lume
+Comment=Web browser with ad and tracker blocking
+Exec=lume %u
+Icon=lume
+Type=Application
+Categories=Network;WebBrowser;
+MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
+StartupNotify=true
+StartupWMClass=pt.lume.Browser

@@ -1,0 +1,1608 @@
+mod branding;
+mod glyph;
+mod menus;
+mod paint;
+mod popup;
+mod settings;
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::ptr::{null, null_mut};
+use std::rc::Rc;
+
+use adblock::Engine;
+use anyhow::{Context, Result, ensure};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::{
+        Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
+        Gdi::*,
+    },
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{
+        Controls::*, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, Shell::*,
+        WindowsAndMessaging::*,
+    },
+};
+use wry::{
+    Rect, WebContext, WebViewExtWindows,
+    dpi::{PhysicalPosition, PhysicalSize},
+};
+
+use crate::{
+    address::{interpret_address, web_url},
+    blocking::filter_engine,
+    browser::{Page, PageMenu, navigate},
+    preferences::{Options, Preferences, Switch},
+    search::{SearchEngine, SearchPreference},
+    shortcuts::{Shortcut, Shortcuts},
+};
+use settings::Section as SettingsSection;
+
+const APP_EVENT: u32 = WM_APP + 1;
+const DEFERRED_EVENTS_TIMER: usize = 1;
+const CAPTION_HOVER_TIMER: usize = 2;
+const SETTINGS_URL: &str = "lume://settings";
+const ADDRESS_EDIT: usize = 1;
+const SHORTCUT_NAME_EDIT: usize = 2;
+const SHORTCUT_URL_EDIT: usize = 3;
+const SETTINGS_SEARCH_EDIT: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum KeyCommand {
+    Address,
+    New,
+    Close,
+    Next,
+    Previous,
+    Back,
+    Forward,
+    Reload,
+    Go,
+    SaveShortcut,
+    NextShortcutField,
+    Settings,
+    SearchSettings,
+    Menu,
+    FullScreen,
+    Downloads,
+    Print,
+    NewWindow,
+    PrivateWindow,
+    History,
+    ClearData,
+    FocusContent,
+    Escape,
+}
+
+pub enum Event {
+    Key(KeyCommand),
+    Refresh(u64),
+    Open(String),
+    Navigate(String),
+    AddressFocus(bool),
+    Resize,
+    SettingsQuery,
+    DataCleared(Result<(), String>),
+    PageMenu(u64, PageMenu),
+}
+
+thread_local! {
+    static EVENTS: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
+}
+
+pub fn post(hwnd: HWND, event: Event) {
+    EVENTS.with_borrow_mut(|queue| {
+        if let Event::Refresh(id) = event
+            && queue
+                .iter()
+                .any(|item| matches!(item, Event::Refresh(queued) if *queued == id))
+        {
+            return;
+        }
+        let notify = queue.is_empty();
+        queue.push_back(event);
+        if notify {
+            unsafe { PostMessageW(hwnd, APP_EVENT, 0, 0) };
+        }
+    });
+}
+
+pub fn shortcut(key: u32) -> Option<KeyCommand> {
+    let down = |key| unsafe { GetKeyState(i32::from(key)) < 0 };
+    match (down(VK_CONTROL), down(VK_MENU), key as u16) {
+        (true, false, 0x4C) => Some(KeyCommand::Address),
+        (true, false, 0x54) => Some(KeyCommand::New),
+        (true, false, 0x4E) if down(VK_SHIFT) => Some(KeyCommand::PrivateWindow),
+        (true, false, 0x4E) => Some(KeyCommand::NewWindow),
+        (true, false, 0x4A) => Some(KeyCommand::Downloads),
+        (true, false, 0x48) => Some(KeyCommand::History),
+        (true, false, 0x50) => Some(KeyCommand::Print),
+        (true, false, VK_DELETE) if down(VK_SHIFT) => Some(KeyCommand::ClearData),
+        (false, true, 0x46) => Some(KeyCommand::Menu),
+        (false, false, VK_F11) => Some(KeyCommand::FullScreen),
+        (true, false, 0x57) => Some(KeyCommand::Close),
+        (true, false, VK_OEM_COMMA) => Some(KeyCommand::Settings),
+        (true, false, 0x52) | (false, false, VK_F5) => Some(KeyCommand::Reload),
+        (true, false, VK_TAB) if down(VK_SHIFT) => Some(KeyCommand::Previous),
+        (true, false, VK_TAB) => Some(KeyCommand::Next),
+        (false, true, VK_LEFT) => Some(KeyCommand::Back),
+        (false, true, VK_RIGHT) => Some(KeyCommand::Forward),
+        _ => None,
+    }
+}
+
+struct HistoryEntry {
+    name: String,
+    url: String,
+}
+
+struct Tab {
+    id: u64,
+    title: String,
+    url: String,
+    page: Option<Page>,
+    protection: bool,
+    settings: bool,
+    address_draft: String,
+}
+
+impl Tab {
+    fn new(id: u64) -> Self {
+        Self {
+            id,
+            title: "New tab".into(),
+            url: String::new(),
+            page: None,
+            protection: true,
+            settings: false,
+            address_draft: String::new(),
+        }
+    }
+
+    fn is_blank(&self) -> bool {
+        !self.settings && self.page.is_none()
+    }
+}
+
+struct App {
+    caption_hover: Option<usize>,
+    caption_opacity: [u8; 3],
+    tabs: Vec<Tab>,
+    active: usize,
+    next_id: u64,
+    window: HWND,
+    address: HWND,
+    shortcut_name: HWND,
+    shortcut_url: HWND,
+    settings_search: HWND,
+    search: SearchPreference,
+    preferences: Preferences,
+    shortcuts: Shortcuts,
+    editing_shortcut: bool,
+    settings_section: SettingsSection,
+    settings_scroll: i32,
+    settings_nav_scroll: i32,
+    settings_query: String,
+    history: Vec<HistoryEntry>,
+    data_clear_pending: bool,
+    data_clear_page: Option<Page>,
+    private: bool,
+    fullscreen: bool,
+    restore_after_fullscreen: bool,
+    context: WebContext,
+    engine: Option<Rc<Engine>>,
+    theme: paint::Theme,
+    active_address: String,
+}
+
+impl App {
+    fn new(window: HWND) -> Result<Self> {
+        let profile =
+            std::env::var_os("LOCALAPPDATA").context("The LocalAppData folder is unavailable")?;
+        let directory = std::path::PathBuf::from(profile).join("LumeBrowser");
+        let profile = directory.join("Profile");
+        std::fs::create_dir_all(&profile).context("Could not create the Lume profile")?;
+        let theme = paint::Theme::new(window);
+        let address = create_edit(
+            window,
+            ADDRESS_EDIT,
+            theme.normal,
+            "Search or enter an address",
+        )?;
+        let shortcut_name = create_edit(window, SHORTCUT_NAME_EDIT, theme.normal, "Name")?;
+        let shortcut_url = create_edit(window, SHORTCUT_URL_EDIT, theme.normal, "URL")?;
+        let settings_search =
+            create_edit(window, SETTINGS_SEARCH_EDIT, theme.tab, "Search settings")?;
+        let preferences = Preferences::load(&directory);
+        let mut tab = Tab::new(1);
+        tab.protection = preferences.options.enabled(Switch::Blocking);
+        Ok(Self {
+            caption_hover: None,
+            caption_opacity: [0; 3],
+            tabs: vec![tab],
+            active: 0,
+            next_id: 2,
+            window,
+            address,
+            shortcut_name,
+            shortcut_url,
+            settings_search,
+            search: SearchPreference::load(&directory),
+            preferences,
+            shortcuts: Shortcuts::load(&directory),
+            editing_shortcut: false,
+            settings_section: SettingsSection::Appearance,
+            settings_scroll: 0,
+            settings_nav_scroll: 0,
+            settings_query: String::new(),
+            history: Vec::new(),
+            data_clear_pending: false,
+            data_clear_page: None,
+            private: std::env::args().skip(1).any(|arg| arg == "--private"),
+            fullscreen: false,
+            restore_after_fullscreen: false,
+            context: WebContext::new(Some(profile)),
+            engine: None,
+            theme,
+            active_address: String::new(),
+        })
+    }
+
+    fn layout(&self) -> paint::Layout {
+        paint::Layout::new(
+            self.window,
+            self.theme.dpi,
+            self.tabs.len(),
+            self.active,
+            if self.shortcuts.visible {
+                let count = self.shortcuts.entries.len();
+                count + usize::from(count < Shortcuts::LIMIT)
+            } else {
+                0
+            },
+            &self.preferences.options,
+            self.fullscreen && self.tabs[self.active].page.is_some(),
+        )
+    }
+
+    fn resize(&self) {
+        let layout = self.layout();
+        let settings = self.tabs[self.active].settings;
+        let search_area = if settings {
+            settings::View::new(self, layout.body).edit
+        } else {
+            RECT::default()
+        };
+        unsafe {
+            for (control, area) in [
+                (self.address, layout.address_edit),
+                (self.shortcut_name, layout.dialog_name),
+                (self.shortcut_url, layout.dialog_url),
+                (self.settings_search, search_area),
+            ] {
+                MoveWindow(
+                    control,
+                    area.left,
+                    area.top,
+                    (area.right - area.left).max(0),
+                    (area.bottom - area.top).max(0),
+                    1,
+                );
+            }
+            ShowWindow(
+                self.address,
+                if layout.fullscreen {
+                    SW_HIDE
+                } else {
+                    SW_SHOWNA
+                },
+            );
+            let query_visible =
+                settings && (!self.settings_query.is_empty() || GetFocus() == self.settings_search);
+            ShowWindow(
+                self.settings_search,
+                if query_visible { SW_SHOWNA } else { SW_HIDE },
+            );
+            for field in [self.shortcut_name, self.shortcut_url] {
+                ShowWindow(
+                    field,
+                    if self.editing_shortcut && self.tabs[self.active].is_blank() {
+                        SW_SHOWNA
+                    } else {
+                        SW_HIDE
+                    },
+                );
+            }
+        }
+        if let Some(page) = &self.tabs[self.active].page {
+            let _ = page.view.set_bounds(layout.web_bounds());
+            let bounds = layout.content;
+            let diameter =
+                if self.preferences.options.enabled(Switch::RoundedFrame) && !layout.fullscreen {
+                    self.theme.s(16)
+                } else {
+                    0
+                };
+            unsafe {
+                if diameter == 0 {
+                    SetWindowRgn(page.view.hwnd().0, null_mut(), 1);
+                } else {
+                    let region = CreateRoundRectRgn(
+                        0,
+                        0,
+                        (bounds.right - bounds.left).max(1),
+                        (bounds.bottom - bounds.top).max(1),
+                        diameter,
+                        diameter,
+                    );
+                    if !region.is_null() && SetWindowRgn(page.view.hwnd().0, region, 1) == 0 {
+                        DeleteObject(region);
+                    }
+                }
+            }
+        }
+        self.repaint();
+    }
+
+    fn repaint(&self) {
+        unsafe { InvalidateRect(self.window, null(), 0) };
+    }
+
+    fn caption_mouse_move(&mut self, packed: LPARAM) {
+        let x = packed as i16 as i32;
+        let y = (packed >> 16) as i16 as i32;
+        let hovered = if y >= 0 && y < self.theme.s(33) {
+            let layout = self.layout();
+            if layout.fullscreen {
+                None
+            } else {
+                layout
+                    .caption
+                    .iter()
+                    .position(|area| paint::inside(*area, x, y))
+            }
+        } else {
+            None
+        };
+        if hovered != self.caption_hover {
+            if hovered.is_some() && self.caption_hover.is_none() {
+                let mut tracking = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: self.window,
+                    dwHoverTime: 0,
+                };
+                unsafe { TrackMouseEvent(&mut tracking) };
+            }
+            self.set_caption_hover(hovered);
+        }
+    }
+
+    fn set_caption_hover(&mut self, hovered: Option<usize>) {
+        if self.caption_hover == hovered {
+            return;
+        }
+        self.caption_hover = hovered;
+        self.animate_caption();
+        if unsafe { SetTimer(self.window, CAPTION_HOVER_TIMER, 15, None) } == 0 {
+            for (index, opacity) in self.caption_opacity.iter_mut().enumerate() {
+                *opacity = if hovered == Some(index) { 255 } else { 0 };
+            }
+            self.repaint();
+        }
+    }
+
+    fn animate_caption(&mut self) {
+        let captions = self.layout().caption;
+        let mut animating = false;
+        for (index, opacity) in self.caption_opacity.iter_mut().enumerate() {
+            let before = *opacity;
+            let hovered = self.caption_hover == Some(index);
+            *opacity = if hovered {
+                opacity.saturating_add(40)
+            } else {
+                opacity.saturating_sub(40)
+            };
+            if *opacity != before {
+                unsafe { InvalidateRect(self.window, &captions[index], 0) };
+            }
+            animating |= *opacity != if hovered { 255 } else { 0 };
+        }
+        if !animating {
+            unsafe { KillTimer(self.window, CAPTION_HOVER_TIMER) };
+        }
+    }
+
+    fn focus_address(&self) {
+        unsafe {
+            SetFocus(self.address);
+            SendMessageW(self.address, EM_SETSEL, 0, -1);
+        }
+    }
+
+    fn focus_content(&self) {
+        let tab = &self.tabs[self.active];
+        if let Some(page) = &tab.page {
+            let _ = page.view.focus();
+        } else if self.editing_shortcut && tab.is_blank() {
+            unsafe { SetFocus(self.shortcut_name) };
+        } else if tab.is_blank() {
+            self.focus_address();
+        } else {
+            unsafe { SetFocus(self.window) };
+        }
+    }
+
+    fn address_value(&self, focused: bool) -> String {
+        let tab = &self.tabs[self.active];
+        if tab.is_blank() {
+            return tab.address_draft.clone();
+        }
+        if !focused
+            && self.preferences.options.enabled(Switch::MinimalAddress)
+            && let Some(url) = web_url(&tab.url)
+        {
+            let host = url.host_str().unwrap_or_default();
+            let host = host.strip_prefix("www.").unwrap_or(host);
+            return if let Some(port) = url.port() {
+                format!("{host}:{port}")
+            } else {
+                host.into()
+            };
+        }
+        tab.url.clone()
+    }
+
+    fn update_address(&mut self, force: bool) {
+        let focused = unsafe { GetFocus() == self.address };
+        let value = self.address_value(focused);
+        if force || (!focused && self.active_address != value) {
+            unsafe { SetWindowTextW(self.address, wide(&value).as_ptr()) };
+            self.active_address = value;
+        }
+    }
+
+    fn hide_active(&mut self) {
+        self.editing_shortcut = false;
+        let tab = &mut self.tabs[self.active];
+        if let Some(page) = &tab.page {
+            page.set_visible(false);
+            if self.preferences.options.enabled(Switch::SaveMemory) {
+                page.trim_if_hidden();
+            }
+        } else if tab.is_blank() {
+            tab.address_draft = window_text(self.address);
+        }
+    }
+
+    fn show_active(&mut self) {
+        self.update_address(true);
+        self.update_window_title();
+        self.resize();
+        if let Some(page) = &self.tabs[self.active].page {
+            page.restore_memory_target();
+            page.set_visible(true);
+        }
+        self.focus_content();
+    }
+
+    fn switch(&mut self, index: usize) {
+        if self.active != index {
+            self.hide_active();
+            self.active = index;
+            self.show_active();
+        }
+    }
+
+    fn add_tab(&mut self) {
+        self.open_tab(false);
+    }
+
+    fn show_settings(&mut self) {
+        self.settings_section = SettingsSection::Appearance;
+        self.open_settings_tab();
+    }
+
+    fn open_settings_tab(&mut self) {
+        self.settings_scroll = 0;
+        self.settings_query.clear();
+        unsafe { SetWindowTextW(self.settings_search, wide("").as_ptr()) };
+        if let Some(index) = self.tabs.iter().position(|tab| tab.settings) {
+            self.switch(index);
+            self.focus_content();
+            self.repaint();
+        } else {
+            self.open_tab(true);
+        }
+        self.sync_settings_address();
+        self.resize();
+    }
+
+    fn sync_settings_address(&mut self) {
+        let tab = &mut self.tabs[self.active];
+        if !tab.settings {
+            return;
+        }
+        tab.url = if self.settings_section == SettingsSection::Appearance {
+            SETTINGS_URL.into()
+        } else {
+            format!("{SETTINGS_URL}/{}", self.settings_section.path())
+        };
+        tab.title = if self.settings_section == SettingsSection::Appearance {
+            "Settings".into()
+        } else if self.settings_section == SettingsSection::History {
+            "History".into()
+        } else {
+            format!("Settings – {}", self.settings_section.title())
+        };
+        self.update_address(true);
+        self.update_window_title();
+    }
+
+    fn open_tab(&mut self, settings: bool) {
+        self.hide_active();
+        self.active = self.tabs.len();
+        let mut tab = Tab::new(self.next_id);
+        tab.protection = self.preferences.options.enabled(Switch::Blocking);
+        if settings {
+            tab.settings = true;
+            tab.title = "Settings".into();
+            tab.url = SETTINGS_URL.into();
+        }
+        self.tabs.push(tab);
+        self.next_id += 1;
+        self.show_active();
+    }
+
+    fn close_tab(&mut self, index: usize) {
+        if self.tabs.len() == 1 {
+            unsafe { PostMessageW(self.window, WM_CLOSE, 0, 0) };
+            return;
+        }
+        if index == self.active {
+            self.editing_shortcut = false;
+            self.tabs.remove(index);
+            self.active = self.active.min(self.tabs.len() - 1);
+            self.show_active();
+        } else {
+            self.tabs.remove(index);
+            if index < self.active {
+                self.active -= 1;
+            }
+            self.repaint();
+        }
+    }
+
+    fn load(&mut self, url: &str) -> Result<()> {
+        self.editing_shortcut = false;
+        if self.tabs[self.active].settings {
+            self.add_tab();
+        }
+        let bounds = self.layout().web_bounds();
+        let tab = &mut self.tabs[self.active];
+        if tab.page.is_none() {
+            let engine = Rc::clone(self.engine.get_or_insert_with(|| Rc::new(filter_engine())));
+            tab.page = Some(Page::create(
+                self.window,
+                tab.id,
+                bounds,
+                &mut self.context,
+                engine,
+                tab.protection,
+                self.private,
+            )?);
+        }
+        if let Some(page) = &tab.page {
+            navigate(page, url)?;
+            tab.url = url.to_owned();
+            if let Some(url) = web_url(url) {
+                tab.title = url.host_str().unwrap_or("Lume").to_owned();
+            }
+        }
+        self.show_active();
+        Ok(())
+    }
+
+    fn refresh(&mut self, id: u64) {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
+            && let Some(page) = &tab.page
+        {
+            let source = page.source();
+            if let Some(url) = web_url(&source) {
+                tab.url = source;
+                let title = page.title();
+                tab.title = if title.trim().is_empty() {
+                    url.host_str().unwrap_or("Lume").into()
+                } else {
+                    title
+                };
+                if !self.private && !page.state.loading.get() {
+                    if let Some(last) = self.history.last_mut().filter(|last| last.url == tab.url) {
+                        last.name.clone_from(&tab.title);
+                    } else {
+                        self.history.push(HistoryEntry {
+                            name: tab.title.clone(),
+                            url: tab.url.clone(),
+                        });
+                        if self.history.len() > 40 {
+                            self.history.remove(0);
+                        }
+                    }
+                }
+            }
+        }
+        self.update_address(false);
+        self.update_window_title();
+        self.repaint();
+    }
+
+    fn update_window_title(&self) {
+        let tab = &self.tabs[self.active];
+        let title = if !tab.is_blank() {
+            format!("{} — Lume", tab.title)
+        } else {
+            if self.private {
+                "Lume — Private browsing".into()
+            } else {
+                "Lume".into()
+            }
+        };
+        if window_text(self.window) != title {
+            unsafe { SetWindowTextW(self.window, wide(&title).as_ptr()) };
+        }
+    }
+
+    fn toggle_protection(&mut self) {
+        let tab = &mut self.tabs[self.active];
+        tab.protection = !tab.protection;
+        if let Some(page) = &tab.page {
+            page.state.enabled.set(tab.protection);
+            let _ = unsafe { page.web.Reload() };
+        }
+        self.repaint();
+    }
+
+    fn key(&mut self, command: KeyCommand) -> Result<()> {
+        let tab = &self.tabs[self.active];
+        match command {
+            KeyCommand::Address => self.focus_address(),
+            KeyCommand::New => self.add_tab(),
+            KeyCommand::Settings => self.show_settings(),
+            KeyCommand::SearchSettings => {
+                if let Some(action) = settings::View::new(self, self.layout().body).first_result() {
+                    self.settings_action(action, self.layout().body)?;
+                }
+            }
+            KeyCommand::Menu => self.show_main_menu(self.layout().menu)?,
+            KeyCommand::FullScreen => self.toggle_fullscreen(),
+            KeyCommand::Downloads => self.show_downloads()?,
+            KeyCommand::Print => {
+                if let Some(page) = &tab.page {
+                    page.print()?;
+                }
+            }
+            KeyCommand::NewWindow => self.new_window(self.private)?,
+            KeyCommand::PrivateWindow => self.new_window(true)?,
+            KeyCommand::History => {
+                self.settings_section = SettingsSection::History;
+                self.open_settings_tab();
+            }
+            KeyCommand::ClearData => self.clear_browsing_data()?,
+            KeyCommand::FocusContent => self.focus_content(),
+            KeyCommand::Close => self.close_tab(self.active),
+            KeyCommand::Next => self.switch((self.active + 1) % self.tabs.len()),
+            KeyCommand::Previous => {
+                self.switch((self.active + self.tabs.len() - 1) % self.tabs.len())
+            }
+            KeyCommand::Back | KeyCommand::Forward | KeyCommand::Reload => {
+                if let Some(page) = &tab.page {
+                    unsafe {
+                        let _ = match command {
+                            KeyCommand::Back => page.web.GoBack(),
+                            KeyCommand::Forward => page.web.GoForward(),
+                            _ => page.web.Reload(),
+                        };
+                    }
+                }
+            }
+            KeyCommand::Go => self.submit(window_text(self.address))?,
+            KeyCommand::SaveShortcut => self.save_shortcut()?,
+            KeyCommand::NextShortcutField => unsafe {
+                SetFocus(if GetFocus() == self.shortcut_name {
+                    self.shortcut_url
+                } else {
+                    self.shortcut_name
+                });
+            },
+            KeyCommand::Escape => {
+                if self.fullscreen {
+                    self.toggle_fullscreen();
+                    return Ok(());
+                }
+                self.editing_shortcut = false;
+                self.tabs[self.active].address_draft.clear();
+                self.show_active();
+            }
+        }
+        Ok(())
+    }
+
+    fn submit(&mut self, input: String) -> Result<()> {
+        if let Some(section) = SettingsSection::from_address(&input) {
+            self.settings_section = section;
+            self.open_settings_tab();
+        } else if let Some(url) = interpret_address(&input, self.search.engine) {
+            self.load(url.as_str())?;
+        }
+        Ok(())
+    }
+
+    fn select_engine(&mut self, engine: SearchEngine) -> Result<()> {
+        self.search
+            .set(engine)
+            .context("Could not save the search engine")?;
+        self.repaint();
+        Ok(())
+    }
+
+    fn content_key(&mut self, key: u16) -> Result<bool> {
+        if key == VK_TAB {
+            self.focus_address();
+            return Ok(true);
+        }
+        if !self.tabs[self.active].settings {
+            return Ok(false);
+        }
+        if key == VK_RETURN || key == VK_SPACE {
+            if self.settings_section == SettingsSection::Search {
+                self.show_search_menu(self.layout().body)?;
+            } else {
+                self.focus_settings_search();
+            }
+            return Ok(true);
+        }
+        if matches!(key, VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT | VK_HOME | VK_END) {
+            let view = settings::View::new(self, self.layout().body);
+            let value = match key {
+                VK_UP => self.settings_scroll - self.theme.s(45),
+                VK_DOWN => self.settings_scroll + self.theme.s(45),
+                VK_PRIOR => self.settings_scroll - self.theme.s(300),
+                VK_NEXT => self.settings_scroll + self.theme.s(300),
+                VK_HOME => 0,
+                _ => view.max_scroll,
+            };
+            self.settings_scroll = value.clamp(0, view.max_scroll);
+            self.repaint();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn focus_settings_search(&self) {
+        unsafe {
+            ShowWindow(self.settings_search, SW_SHOWNA);
+            SetFocus(self.settings_search);
+        }
+    }
+
+    fn scroll_settings(&mut self, packed: LPARAM, delta: i32) {
+        if !self.tabs[self.active].settings {
+            return;
+        }
+        let view = settings::View::new(self, self.layout().body);
+        let mut point = POINT {
+            x: packed as i16 as i32,
+            y: (packed >> 16) as i16 as i32,
+        };
+        unsafe { ScreenToClient(self.window, &mut point) };
+        let step = delta * self.theme.s(105) / 120;
+        if view.nav_contains(point.x, point.y) {
+            self.settings_nav_scroll = (self.settings_nav_scroll.min(view.max_nav_scroll) - step)
+                .clamp(0, view.max_nav_scroll);
+        } else {
+            self.settings_scroll =
+                (self.settings_scroll.min(view.max_scroll) - step).clamp(0, view.max_scroll);
+        }
+        self.repaint();
+    }
+
+    fn settings_action(&mut self, action: settings::Action, anchor: RECT) -> Result<()> {
+        use settings::Action;
+        match action {
+            Action::Section(section) => {
+                self.settings_section = section;
+                self.open_settings_tab();
+            }
+            Action::Layout(mode) => {
+                let mut next = self.preferences.options.clone();
+                next.layout = mode;
+                self.preferences.save(next)?;
+                self.resize();
+            }
+            Action::Toggle(Switch::Shortcuts) => self.toggle_shortcuts()?,
+            Action::Toggle(option) => {
+                let mut next = self.preferences.options.clone();
+                next.toggle(option);
+                self.preferences.save(next)?;
+                self.resize();
+            }
+            Action::SearchEngine => self.show_search_menu(anchor)?,
+            Action::Engine(index) => self.select_engine(SearchEngine::ALL[index])?,
+            Action::ClearData => self.clear_browsing_data()?,
+            Action::Downloads => self.open_target("shell:Downloads")?,
+            Action::DefaultApps => self.open_target("ms-settings:defaultapps")?,
+            Action::Reset => {
+                if self.confirm("Reset appearance settings and the default search engine?") {
+                    self.preferences.save(Options::default())?;
+                    self.select_engine(SearchEngine::default())?;
+                    self.resize();
+                }
+            }
+            Action::OpenHistory(index) => {
+                if let Some(entry) = self.history.get(index) {
+                    let url = entry.url.clone();
+                    self.load(&url)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn open_target(&self, target: &str) -> Result<()> {
+        let result = unsafe {
+            ShellExecuteW(
+                self.window,
+                wide("open").as_ptr(),
+                wide(target).as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        ensure!(
+            result as isize > 32,
+            "Could not open this location in Windows"
+        );
+        Ok(())
+    }
+
+    fn show_downloads(&self) -> Result<()> {
+        if let Some(page) = &self.tabs[self.active].page {
+            page.show_downloads()
+        } else {
+            self.open_target("shell:Downloads")
+        }
+    }
+
+    fn new_window(&self, private: bool) -> Result<()> {
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        if private {
+            command.arg("--private");
+        }
+        command.spawn().context("Could not open a new window")?;
+        Ok(())
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        if self.tabs[self.active].page.is_none() && !self.fullscreen {
+            return;
+        }
+        self.fullscreen = !self.fullscreen;
+        unsafe {
+            if self.fullscreen {
+                self.restore_after_fullscreen = IsZoomed(self.window) == 0;
+                ShowWindow(self.window, SW_MAXIMIZE);
+            } else if self.restore_after_fullscreen {
+                ShowWindow(self.window, SW_RESTORE);
+            }
+        }
+        self.resize();
+        self.focus_content();
+    }
+
+    fn confirm(&self, question: &str) -> bool {
+        unsafe {
+            MessageBoxW(
+                self.window,
+                wide(question).as_ptr(),
+                wide("Lume").as_ptr(),
+                MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2,
+            ) == IDOK
+        }
+    }
+
+    fn clear_browsing_data(&mut self) -> Result<()> {
+        if self.data_clear_pending {
+            return Ok(());
+        }
+        if !self.confirm(
+            "Clear this session's history and the current profile's cookies and site data?",
+        ) {
+            return Ok(());
+        }
+        if let Some(page) = self.tabs.iter().find_map(|tab| tab.page.as_ref()) {
+            page.clear_browsing_data(self.window)?;
+        } else {
+            let engine = Rc::clone(self.engine.get_or_insert_with(|| Rc::new(filter_engine())));
+            let page = Page::create(
+                self.window,
+                0,
+                self.layout().web_bounds(),
+                &mut self.context,
+                engine,
+                true,
+                self.private,
+            )?;
+            page.clear_browsing_data(self.window)?;
+            self.data_clear_page = Some(page);
+        }
+        self.data_clear_pending = true;
+        Ok(())
+    }
+
+    fn show_search_menu(&mut self, area: RECT) -> Result<()> {
+        let engines = SearchEngine::ALL;
+        let options: Vec<_> = engines
+            .iter()
+            .enumerate()
+            .map(|(index, engine)| {
+                let icon = if self.search.engine == *engine {
+                    glyph::Glyph::Check
+                } else {
+                    glyph::Glyph::Find
+                };
+                popup::Row::item(index as u32, engine.name(), icon, "")
+            })
+            .collect();
+        if let Some(popup::Choice::Item(index)) = popup::show(self.window, area, options, 260) {
+            self.select_engine(engines[index as usize])?;
+            self.focus_content();
+        }
+        Ok(())
+    }
+
+    fn open_shortcut_editor(&mut self) {
+        if self.shortcuts.entries.len() >= Shortcuts::LIMIT {
+            return;
+        }
+        self.editing_shortcut = true;
+        let empty = wide("");
+        unsafe {
+            SetWindowTextW(self.shortcut_name, empty.as_ptr());
+            SetWindowTextW(self.shortcut_url, empty.as_ptr());
+        }
+        self.resize();
+        self.focus_content();
+    }
+
+    fn save_shortcut(&mut self) -> Result<()> {
+        if !self.editing_shortcut {
+            return Ok(());
+        }
+        let input = window_text(self.shortcut_url);
+        let input = input.trim();
+        let url = web_url(input).or_else(|| {
+            if input.contains('.')
+                && !input.contains("://")
+                && !input.chars().any(char::is_whitespace)
+            {
+                web_url(&format!("https://{input}"))
+            } else {
+                None
+            }
+        });
+        let url = url.context("Enter a valid HTTP or HTTPS address")?;
+        let title = window_text(self.shortcut_name);
+        let name = if title.trim().is_empty() {
+            url.host_str().unwrap_or("New shortcut").into()
+        } else {
+            title.trim().into()
+        };
+        let mut entries = self.shortcuts.entries.clone();
+        entries.push(Shortcut { name, url });
+        self.shortcuts.update(true, entries)?;
+        self.editing_shortcut = false;
+        self.resize();
+        self.focus_content();
+        Ok(())
+    }
+
+    fn toggle_shortcuts(&mut self) -> Result<()> {
+        self.shortcuts
+            .update(!self.shortcuts.visible, self.shortcuts.entries.clone())?;
+        self.repaint();
+        Ok(())
+    }
+
+    fn remove_shortcut(&mut self, x: i32, y: i32) -> Result<()> {
+        if !self.tabs[self.active].is_blank() || self.editing_shortcut {
+            return Ok(());
+        }
+        if let Some((index, area)) = self
+            .layout()
+            .shortcuts
+            .into_iter()
+            .take(self.shortcuts.entries.len())
+            .enumerate()
+            .find(|(_, area)| paint::inside(*area, x, y))
+            && popup::choose(self.window, area, &["Remover atalho".into()]) == Some(0)
+        {
+            let mut entries = self.shortcuts.entries.clone();
+            entries.remove(index);
+            self.shortcuts.update(true, entries)?;
+            self.repaint();
+        }
+        Ok(())
+    }
+
+    fn hit_test(&self, packed: LPARAM) -> LRESULT {
+        let mut point = POINT {
+            x: packed as i16 as i32,
+            y: (packed >> 16) as i16 as i32,
+        };
+        unsafe { ScreenToClient(self.window, &mut point) };
+        let layout = self.layout();
+        let x = point.x;
+        let y = point.y;
+        if layout.fullscreen {
+            return HTCLIENT as isize;
+        }
+        if unsafe { IsZoomed(self.window) } == 0 {
+            let edge = self.theme.s(6);
+            let right = layout.client.right;
+            let bottom = layout.client.bottom;
+            match (
+                x < edge,
+                x >= right - edge,
+                y < self.theme.s(3),
+                y >= bottom - edge,
+            ) {
+                (true, _, true, _) => return HTTOPLEFT as isize,
+                (_, true, true, _) => return HTTOPRIGHT as isize,
+                (true, _, _, true) => return HTBOTTOMLEFT as isize,
+                (_, true, _, true) => return HTBOTTOMRIGHT as isize,
+                (true, _, _, _) => return HTLEFT as isize,
+                (_, true, _, _) => return HTRIGHT as isize,
+                (_, _, true, _) => return HTTOP as isize,
+                (_, _, _, true) => return HTBOTTOM as isize,
+                _ => {}
+            }
+        }
+        let toolbar = [
+            layout.back,
+            layout.forward,
+            layout.reload,
+            layout.address,
+            layout.shield,
+            layout.extensions,
+            layout.profile,
+            layout.menu,
+        ];
+        if y < layout.caption[0].bottom
+            && !layout.caption.iter().any(|area| paint::inside(*area, x, y))
+            && !toolbar.iter().any(|area| paint::inside(*area, x, y))
+            && !paint::inside(layout.add, x, y)
+            && !layout.tabs.iter().any(|tab| paint::inside(tab.area, x, y))
+        {
+            return HTCAPTION as isize;
+        }
+        HTCLIENT as isize
+    }
+
+    fn event(&mut self, event: Event) -> Result<()> {
+        match event {
+            Event::Key(command) => self.key(command),
+            Event::Refresh(id) => {
+                self.refresh(id);
+                Ok(())
+            }
+            Event::Open(url) => {
+                self.add_tab();
+                self.load(&url)
+            }
+            Event::Navigate(url) => self.load(&url),
+            Event::Resize => {
+                self.resize();
+                Ok(())
+            }
+            Event::PageMenu(id, mut menu) => {
+                if self.tabs[self.active].id == id {
+                    let body = self.layout().content;
+                    self.show_page_menu(&mut menu, body.left, body.top);
+                }
+                Ok(())
+            }
+            Event::SettingsQuery => {
+                let query = window_text(self.settings_search);
+                if self.settings_query != query {
+                    self.settings_scroll = 0;
+                    self.settings_query = query;
+                }
+                self.resize();
+                Ok(())
+            }
+            Event::DataCleared(result) => {
+                self.data_clear_pending = false;
+                self.data_clear_page = None;
+                result
+                    .map_err(|error| anyhow::anyhow!("Could not clear browsing data. {error}"))?;
+                self.history.clear();
+                self.repaint();
+                Ok(())
+            }
+            Event::AddressFocus(focused) => {
+                if (unsafe { GetFocus() == self.address }) == focused
+                    && !self.tabs[self.active].is_blank()
+                {
+                    let next = self.address_value(focused);
+                    if next != self.active_address {
+                        unsafe {
+                            SetWindowTextW(self.address, wide(&next).as_ptr());
+                            if focused {
+                                SendMessageW(self.address, EM_SETSEL, 0, -1);
+                            }
+                        }
+                        self.active_address = next;
+                    }
+                }
+                self.repaint();
+                unsafe { InvalidateRect(self.address, null(), 1) };
+                Ok(())
+            }
+        }
+    }
+
+    fn click(&mut self, x: i32, y: i32) -> Result<()> {
+        let layout = self.layout();
+        if layout.fullscreen {
+            return Ok(());
+        }
+        for (area, command) in [
+            (layout.back, KeyCommand::Back),
+            (layout.forward, KeyCommand::Forward),
+            (layout.reload, KeyCommand::Reload),
+        ] {
+            if paint::inside(area, x, y) {
+                return self.key(command);
+            }
+        }
+        if let Some(index) = layout
+            .caption
+            .iter()
+            .position(|area| paint::inside(*area, x, y))
+        {
+            let command = [
+                SC_MINIMIZE,
+                if unsafe { IsZoomed(self.window) } != 0 {
+                    SC_RESTORE
+                } else {
+                    SC_MAXIMIZE
+                },
+                SC_CLOSE,
+            ][index];
+            unsafe { PostMessageW(self.window, WM_SYSCOMMAND, command as usize, 0) };
+        } else if paint::inside(layout.menu, x, y) {
+            self.show_main_menu(layout.menu)?;
+        } else if paint::inside(layout.shield, x, y) {
+            self.show_blocking_menu(layout.shield);
+        } else if paint::inside(layout.extensions, x, y) {
+            self.show_extensions_menu(layout.extensions);
+        } else if paint::inside(layout.profile, x, y) {
+            self.show_profile_menu(layout.profile)?;
+        } else if paint::inside(layout.add, x, y) {
+            self.add_tab();
+        } else if let Some(tab) = layout.tabs.iter().find(|tab| paint::inside(tab.area, x, y)) {
+            if tab.index == self.active && paint::inside(tab.close, x, y) {
+                self.close_tab(tab.index);
+            } else {
+                self.switch(tab.index);
+            }
+        } else if paint::inside(layout.address, x, y) {
+            self.focus_address();
+        } else if self.tabs[self.active].settings {
+            let view = settings::View::new(self, layout.body);
+            if view.search_contains(x, y) {
+                self.focus_settings_search();
+            } else if let Some(action) = view.click(x, y) {
+                self.settings_action(
+                    action,
+                    paint::rect(x, y, x + self.theme.s(10), y + self.theme.s(16)),
+                )?;
+            }
+        } else if self.tabs[self.active].is_blank() {
+            if self.editing_shortcut {
+                if paint::inside(layout.dialog_ok, x, y) {
+                    return self.save_shortcut();
+                }
+                if paint::inside(layout.dialog_cancel, x, y) {
+                    self.editing_shortcut = false;
+                    self.resize();
+                    self.focus_content();
+                }
+            } else if paint::inside(layout.customize, x, y) {
+                self.settings_section = SettingsSection::Appearance;
+                self.open_settings_tab();
+            } else if let Some(index) = layout
+                .shortcuts
+                .into_iter()
+                .position(|area| paint::inside(area, x, y))
+            {
+                if let Some(link) = self.shortcuts.entries.get(index) {
+                    let url = link.url.clone();
+                    return self.load(url.as_str());
+                }
+                self.open_shortcut_editor();
+            }
+        }
+        Ok(())
+    }
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+fn create_edit(window: HWND, id: usize, font: HFONT, cue: &str) -> Result<HWND> {
+    unsafe {
+        let control = CreateWindowExW(
+            0,
+            wide("EDIT").as_ptr(),
+            null(),
+            WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+            0,
+            0,
+            0,
+            0,
+            window,
+            id as HMENU,
+            GetModuleHandleW(null()),
+            null(),
+        );
+        ensure!(
+            !control.is_null()
+                && SetWindowSubclass(control, Some(address_proc), id, window as usize) != 0,
+            "Could not create the search field"
+        );
+        SendMessageW(control, WM_SETFONT, font as usize, 0);
+        SendMessageW(control, EM_SETLIMITTEXT, 8192, 0);
+        SendMessageW(control, EM_SETCUEBANNER, 1, wide(cue).as_ptr() as isize);
+        SendMessageW(control, EM_SETMARGINS, 3, 0);
+        if id == ADDRESS_EDIT {
+            ShowWindow(control, SW_SHOWNA);
+        }
+        Ok(control)
+    }
+}
+
+fn window_text(hwnd: HWND) -> String {
+    let count = unsafe { GetWindowTextLengthW(hwnd) };
+    let mut buffer = vec![0u16; count as usize + 1];
+    let written = unsafe { GetWindowTextW(hwnd, buffer.as_mut_ptr(), count + 1) };
+    String::from_utf16_lossy(&buffer[..written as usize])
+}
+
+pub fn show_error(message: &str) {
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            wide(message).as_ptr(),
+            wide("Lume").as_ptr(),
+            MB_OK | MB_ICONERROR,
+        )
+    };
+}
+
+pub fn run() -> Result<()> {
+    unsafe {
+        SetProcessDPIAware();
+        let _fonts = branding::Fonts::load();
+        let instance = GetModuleHandleW(null());
+        let class = wide("LumeBrowserWindow");
+        let window_class = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            lpszClassName: class.as_ptr(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hIcon: branding::icon(GetSystemMetrics(SM_CXICON)),
+            ..Default::default()
+        };
+        ensure!(
+            RegisterClassW(&window_class) != 0,
+            "Could not register the Lume window"
+        );
+        let window = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            wide("Lume").as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            1180,
+            780,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        ensure!(!window.is_null(), "Could not create the Lume window");
+        let small_icon = branding::icon(GetSystemMetrics(SM_CXSMICON));
+        SendMessageW(window, WM_SETICON, ICON_SMALL as usize, small_icon as isize);
+        let dark: i32 = 1;
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&dark as *const i32).cast(),
+            size_of::<i32>() as u32,
+        );
+        let app = Box::new(RefCell::new(App::new(window)?));
+        SetWindowLongPtrW(
+            window,
+            GWLP_USERDATA,
+            (&*app as *const RefCell<App>) as isize,
+        );
+        SetWindowPos(
+            window,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        app.borrow().resize();
+        app.borrow().update_window_title();
+        ShowWindow(window, SW_SHOW);
+        app.borrow().focus_content();
+
+        if let Some(url) = std::env::args().nth(1).and_then(|arg| web_url(&arg)) {
+            post(window, Event::Navigate(url.into()));
+        }
+
+        let mut message = MSG::default();
+        loop {
+            match GetMessageW(&mut message, null_mut(), 0, 0) {
+                -1 => return Err(std::io::Error::last_os_error().into()),
+                0 => break,
+                _ => {}
+            }
+            if message.hwnd == window
+                && matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN)
+                && let Some(command) = shortcut(message.wParam as u32)
+            {
+                post(window, Event::Key(command));
+                continue;
+            }
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        if message == WM_NCCALCSIZE {
+            if wp != 0 && IsZoomed(hwnd) != 0 {
+                let info = &mut *(lp as *mut NCCALCSIZE_PARAMS);
+                let monitor = MonitorFromRect(&info.rgrc[0], MONITOR_DEFAULTTONEAREST);
+                let mut bounds = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(monitor, &mut bounds) != 0 {
+                    info.rgrc[0] = bounds.rcWork;
+                }
+            }
+            return 0;
+        }
+        if message == WM_COMMAND
+            && wp as u16 as usize == SETTINGS_SEARCH_EDIT
+            && (wp >> 16) as u16 == EN_CHANGE as u16
+        {
+            post(hwnd, Event::SettingsQuery);
+            return 0;
+        }
+        if message == WM_TIMER && wp == DEFERRED_EVENTS_TIMER {
+            KillTimer(hwnd, DEFERRED_EVENTS_TIMER);
+            PostMessageW(hwnd, APP_EVENT, 0, 0);
+            return 0;
+        }
+        if matches!(message, WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT) {
+            let control = lp as HWND;
+            let id = GetDlgCtrlID(control) as usize;
+            if matches!(
+                id,
+                ADDRESS_EDIT | SETTINGS_SEARCH_EDIT | SHORTCUT_NAME_EDIT | SHORTCUT_URL_EDIT
+            ) {
+                // Edit controls also request their color synchronously during MoveWindow and SetFocus.
+                return paint::edit_color(
+                    wp as HDC,
+                    id == SETTINGS_SEARCH_EDIT,
+                    id == ADDRESS_EDIT && GetFocus() == control,
+                ) as isize;
+            }
+        }
+        let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<App>;
+        if let Some(state) = state.as_ref() {
+            if message == WM_NCHITTEST {
+                if let Ok(app) = state.try_borrow() {
+                    return app.hit_test(lp);
+                }
+            } else if message == WM_PAINT {
+                if let Ok(app) = state.try_borrow() {
+                    app.theme.paint(&app);
+                    return 0;
+                }
+            } else if let Ok(mut app) = state.try_borrow_mut() {
+                let result = match message {
+                    WM_MOUSEMOVE => {
+                        app.caption_mouse_move(lp);
+                        Ok(())
+                    }
+                    WM_MOUSELEAVE => {
+                        app.set_caption_hover(None);
+                        Ok(())
+                    }
+                    WM_NCMOUSEMOVE => {
+                        app.set_caption_hover(None);
+                        return DefWindowProcW(hwnd, message, wp, lp);
+                    }
+                    WM_TIMER if wp == CAPTION_HOVER_TIMER => {
+                        app.animate_caption();
+                        Ok(())
+                    }
+                    WM_SIZE => {
+                        app.resize();
+                        Ok(())
+                    }
+                    WM_ERASEBKGND => return 1,
+                    WM_KEYDOWN => match app.content_key(wp as u16) {
+                        Ok(false) => return DefWindowProcW(hwnd, message, wp, lp),
+                        Ok(true) => Ok(()),
+                        Err(error) => Err(error),
+                    },
+                    WM_LBUTTONUP => app.click(lp as i16 as i32, (lp >> 16) as i16 as i32),
+                    WM_RBUTTONUP => {
+                        let x = lp as i16 as i32;
+                        let y = (lp >> 16) as i16 as i32;
+                        match app.tab_context_menu(x, y) {
+                            Ok(false) => app.remove_shortcut(x, y),
+                            Ok(true) => Ok(()),
+                            Err(error) => Err(error),
+                        }
+                    }
+                    WM_MOUSEWHEEL => {
+                        app.scroll_settings(lp, (wp >> 16) as i16 as i32);
+                        Ok(())
+                    }
+                    WM_CLOSE => {
+                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                        app.tabs.clear();
+                        app.data_clear_page = None;
+                        DestroyWindow(hwnd);
+                        return 0;
+                    }
+                    APP_EVENT => {
+                        let queue = EVENTS.with_borrow_mut(std::mem::take);
+                        for event in queue {
+                            if let Err(error) = app.event(event) {
+                                show_error(&format!("{error:#}"));
+                            }
+                        }
+                        Ok(())
+                    }
+                    _ => return DefWindowProcW(hwnd, message, wp, lp),
+                };
+                if let Err(error) = result {
+                    show_error(&format!("{error:#}"));
+                }
+                return 0;
+            } else {
+                match message {
+                    APP_EVENT => {
+                        SetTimer(hwnd, DEFERRED_EVENTS_TIMER, 60, None);
+                        return 0;
+                    }
+                    WM_SIZE => {
+                        post(hwnd, Event::Resize);
+                        return 0;
+                    }
+                    WM_CLOSE => {
+                        popup::dismiss(hwnd);
+                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                        return 0;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if message == WM_DESTROY {
+            PostQuitMessage(0);
+            return 0;
+        }
+        if message == WM_GETMINMAXINFO {
+            let info = &mut *(lp as *mut MINMAXINFO);
+            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            info.ptMinTrackSize.x = 560 * dpi / 96;
+            info.ptMinTrackSize.y = 400 * dpi / 96;
+            return 0;
+        }
+        DefWindowProcW(hwnd, message, wp, lp)
+    }
+}
+
+unsafe extern "system" fn address_proc(
+    hwnd: HWND,
+    message: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    window: usize,
+) -> LRESULT {
+    unsafe {
+        let parent = window as HWND;
+        if message == WM_ERASEBKGND {
+            let mut bounds = RECT::default();
+            GetClientRect(hwnd, &mut bounds);
+            let dc = wp as HDC;
+            let brush = paint::edit_color(
+                dc,
+                id == SETTINGS_SEARCH_EDIT,
+                id == ADDRESS_EDIT && GetFocus() == hwnd,
+            );
+            FillRect(dc, &bounds, brush);
+            return 1;
+        }
+        if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+            let command = match wp as u16 {
+                VK_RETURN => Some(match id {
+                    ADDRESS_EDIT => KeyCommand::Go,
+                    SETTINGS_SEARCH_EDIT => KeyCommand::SearchSettings,
+                    _ => KeyCommand::SaveShortcut,
+                }),
+                VK_ESCAPE => Some(KeyCommand::Escape),
+                0x41 if GetKeyState(i32::from(VK_CONTROL)) < 0 => {
+                    SendMessageW(hwnd, EM_SETSEL, 0, -1);
+                    return 0;
+                }
+                VK_TAB => shortcut(wp as u32).or(Some(match id {
+                    ADDRESS_EDIT => KeyCommand::FocusContent,
+                    SETTINGS_SEARCH_EDIT => KeyCommand::Address,
+                    _ => KeyCommand::NextShortcutField,
+                })),
+                _ => shortcut(wp as u32),
+            };
+            if let Some(command) = command {
+                post(parent, Event::Key(command));
+                return 0;
+            }
+        }
+        if message == WM_CHAR && matches!(wp, 13 | 27 | 1 | 9 | 12 | 18 | 20 | 23) {
+            return 0;
+        }
+        if id == ADDRESS_EDIT && matches!(message, WM_SETFOCUS | WM_KILLFOCUS) {
+            post(parent, Event::AddressFocus(message == WM_SETFOCUS));
+        }
+        if id == SETTINGS_SEARCH_EDIT && message == WM_KILLFOCUS {
+            post(parent, Event::SettingsQuery);
+        }
+        if message == WM_NCDESTROY {
+            RemoveWindowSubclass(hwnd, Some(address_proc), id);
+        }
+        DefSubclassProc(hwnd, message, wp, lp)
+    }
+}
+
+impl paint::Layout {
+    fn web_bounds(&self) -> Rect {
+        Rect {
+            position: PhysicalPosition::new(self.content.left, self.content.top).into(),
+            size: PhysicalSize::new(
+                (self.content.right - self.content.left).max(1) as u32,
+                (self.content.bottom - self.content.top).max(1) as u32,
+            )
+            .into(),
+        }
+    }
+}

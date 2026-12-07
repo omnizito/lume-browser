@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+
+base=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+export LUME_WEB_EXTENSIONS="$base/usr/lib/lume/web-extensions"
+export LUME_ICON="$base/usr/share/icons/hicolor/256x256/apps/lume.png"
+export LANGUAGE=en_US:en
+
+if ldd "$base/usr/bin/lume" | grep -q 'not found'; then
+    message='Lume requires GTK 3 and WebKitGTK 4.1. On Debian or Ubuntu, install libgtk-3-0 and libwebkit2gtk-4.1-0, or use the equivalent packages for your distribution.'
+    printf '%s\n' "$message" >&2
+    if command -v zenity >/dev/null 2>&1 && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+        zenity --error --title=Lume --text="$message" || true
+    fi
+    exit 1
+fi
+
+exec "$base/usr/bin/lume" "$@"

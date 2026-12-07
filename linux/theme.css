@@ -1,0 +1,16 @@
+.lume { background: #1e2020; color: #e8ebeb; }
+.lume .toolbar { padding: 6px 12px; background: #1e2020; }
+.lume button, .lume .address, .lume combobox button { background: #303333; background-image: none; color: #edf0f0; border: 1px solid #494c4c; border-radius: 7px; text-shadow: none; }
+.lume button:hover { background-color: #3b3e3e; }
+.lume button:disabled { color: #868c8c; }
+.lume .address:focus { border-color: #bac3ff; }
+.lume .shield { color: #ffe193; }
+.lume .tabs, .lume .tabs > header { background: #1e2020; border-color: #343838; }
+.lume .tabs > stack { background: #252727; color: #ebeeee; }
+.lume .tabs tab { background: #1e2020; color: #ced2d2; min-width: 90px; }
+.lume .tabs tab:checked { background: #343737; color: #f0f3f3; }
+.lume .tab-close { border: none; padding: 0 4px; min-height: 22px; background: transparent; }
+.lume .brand-title { font-size: 30px; font-weight: bold; color: #f4f3ff; }
+.lume .settings { padding: 28px 42px; }
+.lume .settings-title { font-size: 24px; font-weight: bold; }
+.lume .setting { background: #303333; border-radius: 8px; padding: 12px; }

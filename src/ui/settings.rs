@@ -1,0 +1,922 @@
+use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*};
+
+use super::{
+    App,
+    glyph::{self, Glyph},
+    paint::{Theme, fill, inside, rect, rounded},
+};
+use crate::preferences::{BrowserLayout, Switch};
+
+pub(super) const BACKGROUND: u32 = 0x001c1c1a;
+const CARD: u32 = 0x00262523;
+const LINE: u32 = 0x003c3b39;
+pub(super) const SEARCH_FIELD: u32 = 0x00363531;
+const TEXT: u32 = 0x00e9e9e9;
+const SUBTEXT: u32 = 0x00cbcbcb;
+const ACCENT: u32 = 0x00ffc3ba;
+const BLUE: u32 = 0x00ac2b06;
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Section {
+    Profiles,
+    #[default]
+    Appearance,
+    Privacy,
+    Performance,
+    Search,
+    DefaultBrowser,
+    Startup,
+    Languages,
+    Downloads,
+    Accessibility,
+    System,
+    Reset,
+    Extensions,
+    About,
+    Engines,
+    History,
+}
+
+impl Section {
+    pub const NAV: [Self; 14] = [
+        Self::Profiles,
+        Self::Appearance,
+        Self::Privacy,
+        Self::Performance,
+        Self::Search,
+        Self::DefaultBrowser,
+        Self::Startup,
+        Self::Languages,
+        Self::Downloads,
+        Self::Accessibility,
+        Self::System,
+        Self::Reset,
+        Self::Extensions,
+        Self::About,
+    ];
+
+    fn info(self) -> (&'static str, &'static str, Glyph) {
+        use Section::*;
+        match self {
+            Profiles => ("Profiles", "profiles", Glyph::Profile),
+            Appearance => ("Appearance", "appearance", Glyph::Appearance),
+            Privacy => ("Privacy and security", "privacy", Glyph::Shield),
+            Performance => ("Performance", "performance", Glyph::Speed),
+            Search => ("Search engine", "search", Glyph::Find),
+            DefaultBrowser => ("Default browser", "defaultBrowser", Glyph::Tab),
+            Startup => ("On startup", "onStartup", Glyph::Power),
+            Languages => ("Languages", "languages", Glyph::Language),
+            Downloads => ("Downloads", "downloads", Glyph::Download),
+            Accessibility => ("Accessibility", "accessibility", Glyph::Access),
+            System => ("System", "system", Glyph::Tools),
+            Reset => ("Reset settings", "reset", Glyph::Reset),
+            Extensions => ("Extensions", "extensions", Glyph::Extensions),
+            About => ("About Lume", "help", Glyph::Info),
+            Engines => ("Manage search engines", "searchEngines", Glyph::Find),
+            History => ("History", "history", Glyph::History),
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        self.info().0
+    }
+    pub fn path(self) -> &'static str {
+        self.info().1
+    }
+
+    pub fn from_address(address: &str) -> Option<Self> {
+        let address = address.trim().trim_end_matches('/');
+        if address.eq_ignore_ascii_case(super::SETTINGS_URL) {
+            return Some(Self::Appearance);
+        }
+        let path = address.strip_prefix("lume://settings/")?;
+        Self::NAV
+            .into_iter()
+            .chain([Self::Engines, Self::History])
+            .find(|section| section.path().eq_ignore_ascii_case(path))
+    }
+
+    fn sidebar(self) -> Self {
+        if self == Self::Engines {
+            Self::Search
+        } else {
+            self
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Action {
+    Section(Section),
+    Layout(BrowserLayout),
+    Toggle(Switch),
+    SearchEngine,
+    Engine(usize),
+    ClearData,
+    Downloads,
+    DefaultApps,
+    Reset,
+    OpenHistory(usize),
+}
+
+struct Tile {
+    label: String,
+    detail: String,
+    icon: Option<Glyph>,
+    control: Control,
+}
+
+enum Control {
+    Text,
+    Link(Action),
+    Button(&'static str, Action),
+    Toggle(Switch),
+    Layouts,
+    SearchChoice,
+}
+
+impl Tile {
+    fn new(label: impl Into<String>, detail: impl Into<String>, control: Control) -> Self {
+        Self {
+            label: label.into(),
+            detail: detail.into(),
+            control,
+            icon: None,
+        }
+    }
+
+    fn link(
+        label: impl Into<String>,
+        detail: impl Into<String>,
+        icon: Glyph,
+        action: Action,
+    ) -> Self {
+        Self {
+            icon: Some(icon),
+            ..Self::new(label, detail, Control::Link(action))
+        }
+    }
+
+    fn toggle(label: &'static str, detail: &'static str, field: Switch) -> Self {
+        Self::new(label, detail, Control::Toggle(field))
+    }
+
+    fn height(&self) -> i32 {
+        match self.control {
+            Control::Layouts => 181,
+            Control::SearchChoice => 127,
+            _ if !self.detail.is_empty() => 65,
+            _ => 49,
+        }
+    }
+}
+
+struct Group(&'static str, Vec<Tile>);
+
+fn groups(app: &App) -> Vec<Group> {
+    use Control::*;
+    use Section::*;
+    let active = app.settings_section;
+    let text = |label, detail| Tile::new(label, detail, Text);
+    let link = Tile::link;
+    match active {
+        Appearance => vec![
+            Group(
+                "Layout",
+                vec![
+                    Tile::new("", "", Layouts),
+                    Tile::toggle("Center the address bar", "", Switch::CenterAddress),
+                    Tile::toggle(
+                        "Simplify the address bar URL",
+                        "Show only the domain when the address bar is inactive",
+                        Switch::MinimalAddress,
+                    ),
+                    Tile::toggle(
+                        "Show loading progress in the address bar",
+                        "",
+                        Switch::Progress,
+                    ),
+                ],
+            ),
+            Group(
+                "Appearance",
+                vec![
+                    Tile::toggle(
+                        "Use rounded corners around web pages",
+                        "",
+                        Switch::RoundedFrame,
+                    ),
+                    Tile::toggle("Show shortcuts on the new tab page", "", Switch::Shortcuts),
+                ],
+            ),
+        ],
+        Search => vec![
+            Group(
+                "Search engine",
+                vec![
+                    Tile::new(
+                        "Search engine",
+                        "Your chosen engine is used for searches from the address bar.",
+                        SearchChoice,
+                    ),
+                    link(
+                        "Manage search engines",
+                        "",
+                        Glyph::Find,
+                        Action::Section(Engines),
+                    ),
+                ],
+            ),
+            Group(
+                "Address bar",
+                vec![Tile::toggle(
+                    "Simplify the address bar URL",
+                    "",
+                    Switch::MinimalAddress,
+                )],
+            ),
+        ],
+        Engines => vec![Group(
+            "Search engines",
+            crate::search::SearchEngine::ALL
+                .into_iter()
+                .enumerate()
+                .map(|(index, engine)| {
+                    let label = if app.search.engine == engine {
+                        "Default"
+                    } else {
+                        "Set default"
+                    };
+                    Tile::new(engine.name(), "", Button(label, Action::Engine(index)))
+                })
+                .collect(),
+        )],
+        Privacy => vec![Group(
+            "Privacy and security",
+            vec![
+                link(
+                    "Clear browsing data",
+                    "Clear session history, cookies, and cache",
+                    Glyph::Trash,
+                    Action::ClearData,
+                ),
+                Tile::toggle(
+                    "Ad and tracker blocking",
+                    "Use Brave's engine with EasyList and EasyPrivacy in new tabs",
+                    Switch::Blocking,
+                ),
+            ],
+        )],
+        Performance => vec![Group(
+            "Memory",
+            vec![Tile::toggle(
+                "Memory saver",
+                "Reduce memory use in background tabs",
+                Switch::SaveMemory,
+            )],
+        )],
+        Downloads => vec![Group(
+            "Downloads",
+            vec![Tile::new(
+                "Location",
+                "Windows Downloads folder",
+                Button("Open", Action::Downloads),
+            )],
+        )],
+        Profiles => vec![Group(
+            "Profiles",
+            vec![text(
+                "Local profile",
+                "This profile is stored in your Windows user account",
+            )],
+        )],
+        DefaultBrowser => vec![Group(
+            "Default browser",
+            vec![Tile::new(
+                "Default apps",
+                "Manage link associations in Windows",
+                Button("Open", Action::DefaultApps),
+            )],
+        )],
+        Startup => vec![Group(
+            "On startup",
+            vec![
+                text(
+                    "Open the new tab page",
+                    "Lume starts with the address bar ready for a search",
+                ),
+                Tile::toggle("Show shortcuts", "", Switch::Shortcuts),
+            ],
+        )],
+        Languages => vec![Group(
+            "Languages",
+            vec![text("English (United States)", "Lume interface language")],
+        )],
+        Accessibility => vec![Group(
+            "Accessibility",
+            vec![link(
+                "Appearance",
+                "Adjust the window and address bar layout",
+                Glyph::Appearance,
+                Action::Section(Appearance),
+            )],
+        )],
+        System => vec![Group(
+            "System",
+            vec![
+                text("Microsoft Edge WebView2", "Engine used to render web pages"),
+                Tile::toggle("Memory saver", "", Switch::SaveMemory),
+            ],
+        )],
+        Reset => vec![Group(
+            "Reset settings",
+            vec![Tile::new(
+                "Restore default settings",
+                "Reset appearance options and the default search engine",
+                Button("Reset", Action::Reset),
+            )],
+        )],
+        Extensions => vec![Group(
+            "Extensions",
+            vec![link(
+                "Ad and tracker blocking",
+                "Brave's blocking engine built into Lume",
+                Glyph::Shield,
+                Action::Section(Privacy),
+            )],
+        )],
+        About => vec![Group(
+            "About Lume",
+            vec![
+                text("Lume", "Native Rust browser for Windows"),
+                text("Ad blocking", "adblock-rust, EasyList, and EasyPrivacy"),
+            ],
+        )],
+        History => {
+            let entries = if app.history.is_empty() {
+                vec![text(
+                    "Session history",
+                    "Pages visited in this window appear here",
+                )]
+            } else {
+                app.history
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .map(|(i, entry)| {
+                        link(
+                            &entry.name,
+                            &entry.url,
+                            Glyph::History,
+                            Action::OpenHistory(i),
+                        )
+                    })
+                    .collect()
+            };
+            vec![Group("History", entries)]
+        }
+    }
+}
+
+pub(super) struct View {
+    body: RECT,
+    title: RECT,
+    search: RECT,
+    pub edit: RECT,
+    main: RECT,
+    nav_clip: RECT,
+    nav: Vec<(Section, RECT)>,
+    separators: [i32; 2],
+    groups: Vec<Group>,
+    query: String,
+    nav_scroll: i32,
+    scroll: i32,
+    pub max_scroll: i32,
+    pub max_nav_scroll: i32,
+    dpi: i32,
+}
+
+impl View {
+    pub fn new(app: &App, body: RECT) -> Self {
+        let dpi = app.theme.dpi;
+        let s = |n| n * dpi / 96;
+        let width = body.right - body.left;
+        let sidebar = (width / 4).clamp(s(155), s(267));
+        let nav_clip = rect(
+            body.left + 1,
+            body.top + s(65),
+            body.left + sidebar,
+            body.bottom - 1,
+        );
+        let left = (body.left + sidebar + s(19)).max(body.left + (width - s(680)) / 2 + s(87));
+        let right = (left + s(680)).min(body.right - s(22));
+        let main = rect(left, body.top + s(76), right, body.bottom - 1);
+        let search = rect(
+            left - s(6),
+            body.top + s(11),
+            right + s(6),
+            body.top + s(47),
+        );
+        let max_nav_scroll = (s(604) - (nav_clip.bottom - nav_clip.top)).max(0);
+        let nav_scroll = app.settings_nav_scroll.clamp(0, max_nav_scroll);
+        let start = nav_clip.top - nav_scroll;
+        let nav = Section::NAV
+            .into_iter()
+            .enumerate()
+            .map(|(index, section)| {
+                let offset = index as i32 * 40
+                    + if index >= 12 {
+                        34
+                    } else if index >= 7 {
+                        17
+                    } else {
+                        0
+                    };
+                let y = start + s(offset);
+                (
+                    section,
+                    rect(nav_clip.left + s(7), y, nav_clip.right - s(6), y + s(39)),
+                )
+            })
+            .collect();
+        let query = app.settings_query.trim().to_lowercase();
+        let groups = if query.is_empty() {
+            groups(app)
+        } else {
+            let matches: Vec<_> = Section::NAV
+                .into_iter()
+                .filter(|section| {
+                    section.title().to_lowercase().contains(&query)
+                        || section.path().to_lowercase().contains(&query)
+                })
+                .map(|section| {
+                    Tile::link(
+                        section.title(),
+                        "",
+                        section.info().2,
+                        Action::Section(section),
+                    )
+                })
+                .collect();
+            vec![Group(
+                "Search results",
+                if matches.is_empty() {
+                    vec![Tile::new(
+                        "No results",
+                        "Try a different search",
+                        Control::Text,
+                    )]
+                } else {
+                    matches
+                },
+            )]
+        };
+        let full_height = groups
+            .iter()
+            .map(|group| s(45) + group.1.iter().map(|row| s(row.height())).sum::<i32>() + s(19))
+            .sum::<i32>();
+        let max_scroll = (full_height - (main.bottom - main.top)).max(0);
+        Self {
+            body,
+            title: rect(
+                body.left + s(22),
+                body.top + s(7),
+                nav_clip.right,
+                body.top + s(51),
+            ),
+            search,
+            edit: rect(
+                search.left + s(40),
+                search.top + s(9),
+                search.right - s(12),
+                search.bottom - s(6),
+            ),
+            main,
+            nav_clip,
+            nav,
+            separators: [start + s(289), start + s(506)],
+            groups,
+            query,
+            nav_scroll,
+            scroll: app.settings_scroll.clamp(0, max_scroll),
+            max_scroll,
+            max_nav_scroll,
+            dpi,
+        }
+    }
+
+    fn s(&self, n: i32) -> i32 {
+        n * self.dpi / 96
+    }
+
+    fn rows(&self, mut visit: impl FnMut(&Group, RECT, RECT)) {
+        let mut y = self.main.top - self.scroll;
+        for group in &self.groups {
+            let heading = rect(
+                self.main.left + 1,
+                y + self.s(5),
+                self.main.right,
+                y + self.s(35),
+            );
+            let top = y + self.s(45);
+            let bottom = top + group.1.iter().map(|row| self.s(row.height())).sum::<i32>();
+            visit(
+                group,
+                heading,
+                rect(self.main.left, top, self.main.right, bottom),
+            );
+            y = bottom + self.s(19);
+        }
+    }
+
+    pub fn nav_contains(&self, x: i32, y: i32) -> bool {
+        inside(self.nav_clip, x, y)
+    }
+    pub fn search_contains(&self, x: i32, y: i32) -> bool {
+        inside(self.search, x, y)
+    }
+
+    pub fn click(&self, x: i32, y: i32) -> Option<Action> {
+        if self.nav_contains(x, y) {
+            return self
+                .nav
+                .iter()
+                .find(|(_, bounds)| inside(*bounds, x, y))
+                .map(|(section, _)| Action::Section(*section));
+        }
+        if !inside(self.main, x, y) {
+            return None;
+        }
+        let mut result = None;
+        self.rows(|group, _, card| {
+            let mut top = card.top;
+            for tile in &group.1 {
+                let area = rect(card.left, top, card.right, top + self.s(tile.height()));
+                top = area.bottom;
+                if !inside(area, x, y) {
+                    continue;
+                }
+                result = match tile.control {
+                    Control::Link(action) | Control::Button(_, action) => Some(action),
+                    Control::SearchChoice => Some(Action::SearchEngine),
+                    Control::Toggle(field) => Some(Action::Toggle(field)),
+                    Control::Layouts => self
+                        .layout_cards(area)
+                        .into_iter()
+                        .zip(BrowserLayout::ALL)
+                        .find(|(bounds, _)| inside(*bounds, x, y))
+                        .map(|(_, mode)| Action::Layout(mode)),
+                    Control::Text => None,
+                };
+            }
+        });
+        result
+    }
+
+    pub fn first_result(&self) -> Option<Action> {
+        if self.query.is_empty() {
+            return None;
+        }
+        match self.groups.first()?.1.first()?.control {
+            Control::Link(action) => Some(action),
+            _ => None,
+        }
+    }
+
+    fn layout_cards(&self, area: RECT) -> [RECT; 4] {
+        let s = |n| self.s(n);
+        let available = area.right - area.left - s(36);
+        let gap = if available >= s(480) { s(22) } else { s(7) };
+        let width = (available - 3 * gap) / 4;
+        std::array::from_fn(|i| {
+            let x = area.left + s(18) + i as i32 * (width + gap);
+            rect(x, area.top + s(18), x + width, area.top + s(170))
+        })
+    }
+
+    pub fn draw(&self, dc: HDC, app: &App) {
+        let theme = &app.theme;
+        theme.text(dc, "Settings", self.title, TEXT, theme.heading, DT_LEFT);
+        rounded(dc, self.search, self.s(14), SEARCH_FIELD, SEARCH_FIELD);
+        glyph::draw(
+            dc,
+            Glyph::Find,
+            self.search.left + self.s(20),
+            (self.search.top + self.search.bottom) / 2,
+            self.s(12),
+            SUBTEXT,
+        );
+        if app.settings_query.is_empty() {
+            theme.text(
+                dc,
+                "Search settings",
+                self.edit,
+                SUBTEXT,
+                theme.tab,
+                DT_LEFT,
+            );
+        }
+
+        unsafe {
+            let old = SaveDC(dc);
+            IntersectClipRect(
+                dc,
+                self.nav_clip.left,
+                self.nav_clip.top,
+                self.nav_clip.right,
+                self.nav_clip.bottom,
+            );
+            for y in self.separators {
+                fill(
+                    dc,
+                    rect(self.nav_clip.left, y, self.nav_clip.right, y + 1),
+                    LINE,
+                );
+            }
+            for &(section, area) in &self.nav {
+                let selected = section == app.settings_section.sidebar();
+                let tint = if selected { ACCENT } else { TEXT };
+                if selected {
+                    rounded(dc, area, self.s(14), CARD, CARD);
+                }
+                let y = (area.top + area.bottom) / 2;
+                glyph::draw(
+                    dc,
+                    section.info().2,
+                    area.left + self.s(27),
+                    y,
+                    self.s(16),
+                    tint,
+                );
+                theme.text(
+                    dc,
+                    section.title(),
+                    rect(
+                        area.left + self.s(54),
+                        area.top,
+                        area.right - self.s(6),
+                        area.bottom,
+                    ),
+                    tint,
+                    theme.bold,
+                    DT_LEFT,
+                );
+            }
+            RestoreDC(dc, old);
+            let old = SaveDC(dc);
+            IntersectClipRect(
+                dc,
+                self.main.left - 1,
+                self.main.top,
+                self.main.right + 1,
+                self.main.bottom - self.s(7),
+            );
+            self.rows(|group, heading, card| self.draw_group(dc, app, group, heading, card));
+            RestoreDC(dc, old);
+        }
+        self.scrollbar(
+            dc,
+            self.body.right - self.s(7),
+            self.main,
+            self.scroll,
+            self.max_scroll,
+        );
+        self.scrollbar(
+            dc,
+            self.nav_clip.right - self.s(4),
+            self.nav_clip,
+            self.nav_scroll,
+            self.max_nav_scroll,
+        );
+    }
+
+    fn scrollbar(&self, dc: HDC, x: i32, area: RECT, scroll: i32, max: i32) {
+        if max == 0 {
+            return;
+        }
+        let track = (area.bottom - area.top - self.s(8)).max(1);
+        let height = (track * track / (track + max)).max(self.s(22));
+        let top = area.top + (track - height) * scroll / max;
+        rounded(
+            dc,
+            rect(x, top, x + self.s(4), top + height),
+            self.s(4),
+            0x007e7e7e,
+            0x007e7e7e,
+        );
+    }
+
+    fn draw_group(&self, dc: HDC, app: &App, group: &Group, heading: RECT, card: RECT) {
+        let s = |n| self.s(n);
+        let theme = &app.theme;
+        theme.text(dc, group.0, heading, TEXT, theme.normal, DT_LEFT);
+        rounded(dc, card, s(17), CARD, 0x00161616);
+        let mut top = card.top;
+        for (index, row) in group.1.iter().enumerate() {
+            let height = s(row.height());
+            let area = rect(card.left, top, card.right, top + height);
+            top = area.bottom;
+            if index > 0 {
+                fill(
+                    dc,
+                    rect(card.left + 1, area.top, card.right - 1, area.top + 1),
+                    LINE,
+                );
+            }
+            if matches!(row.control, Control::Layouts) {
+                self.draw_layouts(dc, app, area);
+                continue;
+            }
+            let left = card.left + s(if row.icon.is_some() { 56 } else { 20 });
+            let left_controls = matches!(
+                row.control,
+                Control::Button(..) | Control::Toggle(_) | Control::Link(_)
+            );
+            let right = card.right - s(if left_controls { 98 } else { 21 });
+            if let Some(icon) = row.icon {
+                glyph::draw(
+                    dc,
+                    icon,
+                    card.left + s(30),
+                    area.top + height / 2,
+                    s(16),
+                    SUBTEXT,
+                );
+            }
+            if row.detail.is_empty() {
+                theme.text(
+                    dc,
+                    &row.label,
+                    rect(left, area.top, right, area.bottom),
+                    TEXT,
+                    theme.normal,
+                    DT_LEFT,
+                );
+            } else {
+                theme.text(
+                    dc,
+                    &row.label,
+                    rect(left, area.top + s(11), right, area.top + s(34)),
+                    TEXT,
+                    theme.normal,
+                    DT_LEFT,
+                );
+                theme.text(
+                    dc,
+                    &row.detail,
+                    rect(left, area.top + s(33), right, area.top + s(53)),
+                    SUBTEXT,
+                    theme.normal,
+                    DT_LEFT,
+                );
+            }
+            match row.control {
+                Control::Toggle(field) => {
+                    let enabled = if matches!(field, Switch::Shortcuts) {
+                        app.shortcuts.visible
+                    } else {
+                        app.preferences.options.enabled(field)
+                    };
+                    let x = card.right - s(33);
+                    let y = area.top + height / 2;
+                    let base = if enabled { ACCENT } else { 0x00636261 };
+                    rounded(
+                        dc,
+                        rect(x - s(13), y - s(8), x + s(13), y + s(8)),
+                        s(16),
+                        base,
+                        if enabled { base } else { 0x00808080 },
+                    );
+                    let (knob, tint, radius) = if enabled {
+                        (x + s(5), BLUE, s(6))
+                    } else {
+                        (x - s(5), 0x00999898, s(4))
+                    };
+                    rounded(
+                        dc,
+                        rect(knob - radius, y - radius, knob + radius, y + radius),
+                        radius * 2,
+                        tint,
+                        tint,
+                    );
+                }
+                Control::Link(_) => glyph::draw(
+                    dc,
+                    Glyph::Arrow,
+                    card.right - s(28),
+                    area.top + height / 2,
+                    s(16),
+                    SUBTEXT,
+                ),
+                Control::Button(label, _) => {
+                    self.button(dc, theme, label, area, area.top + height / 2)
+                }
+                Control::SearchChoice => {
+                    let y = area.bottom - s(28);
+                    glyph::draw(dc, Glyph::Find, left + s(8), y, s(15), ACCENT);
+                    theme.text(
+                        dc,
+                        app.search.engine.name(),
+                        rect(left + s(27), y - s(18), right, y + s(18)),
+                        TEXT,
+                        theme.normal,
+                        DT_LEFT,
+                    );
+                    self.button(dc, theme, "Change", area, y);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn button(&self, dc: HDC, theme: &Theme, label: &str, area: RECT, y: i32) {
+        let s = |n| self.s(n);
+        let button = rect(
+            area.right - s(100),
+            y - s(18),
+            area.right - s(20),
+            y + s(18),
+        );
+        rounded(dc, button, s(14), CARD, 0x00787471);
+        theme.text(dc, label, button, ACCENT, theme.bold, DT_CENTER);
+    }
+
+    fn draw_layouts(&self, dc: HDC, app: &App, area: RECT) {
+        let s = |n| self.s(n);
+        for (tile, mode) in self.layout_cards(area).into_iter().zip(BrowserLayout::ALL) {
+            let selected = app.preferences.options.layout == mode;
+            let preview = rect(tile.left, tile.top, tile.right, tile.top + s(91));
+            rounded(
+                dc,
+                preview,
+                s(11),
+                0x0021201f,
+                if selected { ACCENT } else { LINE },
+            );
+            let width = (preview.right - preview.left - s(7)).max(8);
+            let x = preview.left + s(4);
+            let y = preview.top + s(4);
+            let bar = |x, y, width| {
+                rounded(
+                    dc,
+                    rect(x, y, x + width, y + s(8)),
+                    s(6),
+                    0x00797979,
+                    0x00797979,
+                )
+            };
+            match mode {
+                BrowserLayout::Classic => {
+                    for i in 0..3 {
+                        bar(x + i * width / 4, y, width / 4 - s(2));
+                    }
+                    bar(x, y + s(10), width);
+                }
+                BrowserLayout::Dynamic => {
+                    bar(x, y, width);
+                    for i in 0..3 {
+                        bar(x + i * width / 4, y + s(10), width / 4 - s(2));
+                    }
+                }
+                BrowserLayout::Compact => {
+                    bar(x, y, width / 3);
+                    for i in 0..3 {
+                        bar(x + width / 3 + s(3) + i * width / 6, y, width / 6 - s(2));
+                    }
+                }
+                BrowserLayout::Vertical => {
+                    bar(x, y, width);
+                    for i in 1..4 {
+                        bar(x, y + s(i * 10), width / 4);
+                    }
+                }
+            }
+            app.theme.text(
+                dc,
+                mode.name(),
+                rect(tile.left, tile.top + s(96), tile.right, tile.top + s(123)),
+                TEXT,
+                app.theme.normal,
+                DT_CENTER,
+            );
+            let center = (tile.left + tile.right) / 2;
+            let y = tile.top + s(135);
+            rounded(
+                dc,
+                rect(center - s(8), y - s(8), center + s(8), y + s(8)),
+                s(16),
+                CARD,
+                if selected { ACCENT } else { 0x00909090 },
+            );
+            if selected {
+                rounded(
+                    dc,
+                    rect(center - s(4), y - s(4), center + s(4), y + s(4)),
+                    s(8),
+                    ACCENT,
+                    ACCENT,
+                );
+            }
+        }
+    }
+}
