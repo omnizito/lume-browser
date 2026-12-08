@@ -38,6 +38,7 @@ const PROFILE: u32 = 17;
 const PROTECTION: u32 = 18;
 const TOGGLE_BLOCK: u32 = 19;
 const RELOAD: u32 = 20;
+const IMPORTED_BOOKMARKS: u32 = 21;
 const HISTORY_ENTRY: u32 = 100;
 const BOOKMARK_ENTRY: u32 = 200;
 const CLIPBOARD_UNICODE_TEXT: u32 = 13;
@@ -66,6 +67,14 @@ impl App {
             Row::item(ADD_BOOKMARK, "Bookmark this page", Star, "")
                 .disabled(!can_use_page || self.private),
         ];
+        if !self.private {
+            bookmarks.push(Row::item(
+                IMPORTED_BOOKMARKS,
+                "Imported bookmarks",
+                Star,
+                "",
+            ));
+        }
         bookmarks.extend(
             self.shortcuts
                 .entries
@@ -279,6 +288,10 @@ impl App {
                         PROTECTION => SettingsSection::Privacy,
                         _ => SettingsSection::Appearance,
                     };
+                    self.open_settings_tab();
+                }
+                IMPORTED_BOOKMARKS => {
+                    self.settings_section = SettingsSection::ImportedBookmarks;
                     self.open_settings_tab();
                 }
                 n if (HISTORY_ENTRY..BOOKMARK_ENTRY).contains(&n) => {

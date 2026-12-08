@@ -7,19 +7,25 @@ mod settings;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use adblock::Engine;
 use anyhow::{Context, Result, ensure};
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    CommDlgExtendedError, GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
+    OPENFILENAMEW,
+};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{
         Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
         Gdi::*,
     },
-    System::LibraryLoader::GetModuleHandleW,
+    System::{Com::CoTaskMemFree, LibraryLoader::GetModuleHandleW},
     UI::{
         Controls::*, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, Shell::*,
         WindowsAndMessaging::*,
@@ -34,6 +40,7 @@ use crate::{
     address::{interpret_address, web_url},
     blocking::filter_engine,
     browser::{Page, PageMenu, navigate},
+    import_data::{self, Collections, Selection, Source, SourceKind, Store},
     preferences::{BrowserLayout, Options, Preferences, Switch},
     search::{SearchEngine, SearchPreference},
     shortcuts::{Shortcut, Shortcuts},
@@ -173,6 +180,7 @@ impl Tab {
 struct App {
     caption_hover: Option<usize>,
     hovered_tab: Option<u64>,
+    hovered_toolbar_button: Option<usize>,
     opening_tab: Option<(u64, Instant)>,
     caption_opacity: [u8; 3],
     search_focus_opacity: [u8; 2],
@@ -193,6 +201,12 @@ struct App {
     settings_nav_scroll: i32,
     settings_query: String,
     history: Vec<HistoryEntry>,
+    import_store: Store,
+    imported: Collections,
+    import_page: usize,
+    import_sources: Vec<Source>,
+    import_source: usize,
+    import_selection: Selection,
     data_clear_pending: bool,
     data_clear_page: Option<Page>,
     private: bool,
@@ -228,6 +242,7 @@ impl App {
         Ok(Self {
             caption_hover: None,
             hovered_tab: None,
+            hovered_toolbar_button: None,
             opening_tab: None,
             caption_opacity: [0; 3],
             search_focus_opacity: [0; 2],
@@ -248,6 +263,12 @@ impl App {
             settings_nav_scroll: 0,
             settings_query: String::new(),
             history: Vec::new(),
+            import_store: Store::new(&directory),
+            imported: Collections::default(),
+            import_page: 0,
+            import_sources: Vec::new(),
+            import_source: 0,
+            import_selection: Selection::default(),
             data_clear_pending: false,
             data_clear_page: None,
             private: std::env::args().skip(1).any(|arg| arg == "--private"),
@@ -369,6 +390,7 @@ impl App {
         {
             self.set_caption_hover(None);
             self.set_tab_hover(None);
+            self.set_toolbar_hover(None);
             return;
         }
         let layout = self.layout();
@@ -385,9 +407,18 @@ impl App {
         } else {
             layout.tab_at(x, y).map(|tab| self.tabs[tab.index].id)
         };
-        if (hovered.is_some() || tab.is_some())
+        let toolbar_button = (!layout.fullscreen)
+            .then(|| {
+                layout
+                    .toolbar_buttons()
+                    .iter()
+                    .position(|area| paint::inside(*area, x, y))
+            })
+            .flatten();
+        if (hovered.is_some() || tab.is_some() || toolbar_button.is_some())
             && self.caption_hover.is_none()
             && self.hovered_tab.is_none()
+            && self.hovered_toolbar_button.is_none()
         {
             let mut tracking = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -399,6 +430,14 @@ impl App {
         }
         self.set_caption_hover(hovered);
         self.set_tab_hover(tab);
+        self.set_toolbar_hover(toolbar_button);
+    }
+
+    fn set_toolbar_hover(&mut self, button: Option<usize>) {
+        if self.hovered_toolbar_button != button {
+            self.hovered_toolbar_button = button;
+            self.repaint();
+        }
     }
 
     fn set_tab_hover(&mut self, tab: Option<u64>) {
@@ -601,6 +640,23 @@ impl App {
     }
 
     fn open_settings_tab(&mut self) {
+        self.import_page = 0;
+        if self.settings_section == SettingsSection::Import && !self.private {
+            self.import_sources = import_data::sources();
+            self.import_source = 0;
+            self.import_selection = Selection::default();
+        }
+        if !self.private
+            && matches!(
+                self.settings_section,
+                SettingsSection::ImportedBookmarks | SettingsSection::ImportedHistory
+            )
+        {
+            match self.import_store.load() {
+                Ok(data) => self.imported = data,
+                Err(error) => show_error(&format!("{error:#}")),
+            }
+        }
         self.settings_scroll = 0;
         self.settings_query.clear();
         unsafe { SetWindowTextW(self.settings_search, wide("").as_ptr()) };
@@ -858,6 +914,10 @@ impl App {
         if key == VK_RETURN || key == VK_SPACE {
             if self.settings_section == SettingsSection::Search {
                 self.show_search_menu(self.layout().body)?;
+            } else if self.settings_section == SettingsSection::Import
+                && self.settings_query.is_empty()
+            {
+                self.settings_action(settings::Action::ImportSource, self.layout().body)?;
             } else {
                 self.focus_settings_search();
             }
@@ -931,6 +991,50 @@ impl App {
             Action::SearchEngine => self.show_search_menu(anchor)?,
             Action::Engine(index) => self.select_engine(SearchEngine::ALL[index])?,
             Action::ClearData => self.clear_browsing_data()?,
+            Action::ImportSource => {
+                let rows = self
+                    .import_sources
+                    .iter()
+                    .enumerate()
+                    .map(|(index, source)| {
+                        let glyph = if index == self.import_source {
+                            glyph::Glyph::Check
+                        } else {
+                            glyph::Glyph::Profile
+                        };
+                        popup::Row::item(index as u32 + 1, &source.label, glyph, "")
+                    })
+                    .collect();
+                let anchor = settings::View::new(self, self.layout().body).import_source_anchor();
+                if let Some(popup::Choice::Item(id)) = popup::show(self.window, anchor, rows, 320) {
+                    self.import_source = (id - 1) as usize;
+                    self.repaint();
+                }
+            }
+            Action::ImportItem(item) => {
+                self.import_selection
+                    .set(item, !self.import_selection.enabled(item));
+                self.repaint();
+            }
+            Action::Import => self.import_browser_data()?,
+            Action::ImportedPage(page) => {
+                self.import_page = page;
+                self.settings_scroll = 0;
+                self.resize();
+            }
+            Action::OpenImported(bookmarks, index) => {
+                let entries = if bookmarks {
+                    &self.imported.bookmarks
+                } else {
+                    &self.imported.history
+                };
+                if !self.private
+                    && let Some(entry) = entries.get(index)
+                    && let Some(url) = web_url(&entry.url)
+                {
+                    self.load(url.as_str())?;
+                }
+            }
             Action::Downloads => self.open_target("shell:Downloads")?,
             Action::DefaultApps => self.open_target("ms-settings:defaultapps")?,
             Action::Reset => {
@@ -948,6 +1052,104 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    fn import_browser_data(&mut self) -> Result<()> {
+        let Some(source) = self.import_sources.get(self.import_source) else {
+            return Ok(());
+        };
+        let kind = source.kind;
+        if self.private || !self.import_selection.any(kind) {
+            return Ok(());
+        }
+        let source_path = match kind {
+            SourceKind::Folder => self.choose_import_profile()?,
+            SourceKind::Html => self.choose_bookmarks_file()?,
+            _ => source.path.clone(),
+        };
+        let Some(path) = source_path else {
+            return Ok(());
+        };
+        let mut selection = self.import_selection;
+        if !kind.supports(import_data::Item::Search) {
+            selection.set(import_data::Item::Search, false);
+        }
+        let (data, message) = if kind == SourceKind::Html {
+            self.import_store.import_html(&path)?
+        } else {
+            self.import_store
+                .import(&path, &mut self.search, selection)?
+        };
+        self.imported = data;
+        self.repaint();
+        unsafe {
+            MessageBoxW(
+                self.window,
+                wide(&message).as_ptr(),
+                wide("Import browser data").as_ptr(),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
+        Ok(())
+    }
+
+    fn choose_import_profile(&self) -> Result<Option<PathBuf>> {
+        let title = wide(crate::import_data::PICK_PROFILE);
+        let mut display_name = [0; MAX_PATH as usize];
+        let browse = BROWSEINFOW {
+            hwndOwner: self.window,
+            pszDisplayName: display_name.as_mut_ptr(),
+            lpszTitle: title.as_ptr(),
+            ulFlags: BIF_RETURNONLYFSDIRS | BIF_EDITBOX,
+            ..Default::default()
+        };
+        let selection = unsafe { SHBrowseForFolderW(&browse) };
+        if selection.is_null() {
+            return Ok(None);
+        }
+        let mut path = [0; MAX_PATH as usize];
+        let valid = unsafe { SHGetPathFromIDListW(selection, path.as_mut_ptr()) };
+        unsafe { CoTaskMemFree(selection.cast()) };
+        ensure!(valid != 0, "Select a local browser profile folder");
+        let end = path
+            .iter()
+            .position(|&value| value == 0)
+            .unwrap_or(path.len());
+        Ok(Some(PathBuf::from(std::ffi::OsString::from_wide(
+            &path[..end],
+        ))))
+    }
+
+    fn choose_bookmarks_file(&self) -> Result<Option<PathBuf>> {
+        let mut path = vec![0; 32768];
+        let filter = wide("Bookmarks HTML files\0*.html;*.htm\0");
+        let title = wide("Select a bookmarks file");
+        let mut picker = OPENFILENAMEW {
+            lStructSize: size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: self.window,
+            lpstrFile: path.as_mut_ptr(),
+            nMaxFile: path.len() as u32,
+            lpstrFilter: filter.as_ptr(),
+            nFilterIndex: 1,
+            lpstrTitle: title.as_ptr(),
+            Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+            ..Default::default()
+        };
+        if unsafe { GetOpenFileNameW(&mut picker) } == 0 {
+            let error = unsafe { CommDlgExtendedError() };
+            ensure!(
+                error == 0,
+                "Could not open the bookmarks file picker ({error})"
+            );
+            return Ok(None);
+        }
+        let end = path
+            .iter()
+            .position(|&value| value == 0)
+            .unwrap_or(path.len());
+        Ok(Some(PathBuf::from(std::ffi::OsString::from_wide(
+            &path[..end],
+        ))))
     }
 
     fn open_target(&self, target: &str) -> Result<()> {
@@ -1017,9 +1219,12 @@ impl App {
         if self.data_clear_pending {
             return Ok(());
         }
-        if !self.confirm(
-            "Clear this session's history and the current profile's cookies and site data?",
-        ) {
+        let question = if self.private {
+            "Clear this session's history and the current profile's cookies and site data?"
+        } else {
+            "Clear session history, imported history, cookies, and site data?"
+        };
+        if !self.confirm(question) {
             return Ok(());
         }
         if let Some(page) = self.tabs.iter().find_map(|tab| tab.page.as_ref()) {
@@ -1173,19 +1378,11 @@ impl App {
                 _ => {}
             }
         }
-        let toolbar = [
-            layout.back,
-            layout.forward,
-            layout.reload,
-            layout.address,
-            layout.shield,
-            layout.extensions,
-            layout.profile,
-            layout.menu,
-        ];
+        let toolbar = layout.toolbar_buttons();
         if y < layout.caption[0].bottom
             && !layout.caption.iter().any(|area| paint::inside(*area, x, y))
             && !toolbar.iter().any(|area| paint::inside(*area, x, y))
+            && !paint::inside(layout.address, x, y)
             && !paint::inside(layout.add, x, y)
         {
             return HTCAPTION as isize;
@@ -1231,6 +1428,9 @@ impl App {
                 result
                     .map_err(|error| anyhow::anyhow!("Could not clear browsing data. {error}"))?;
                 self.history.clear();
+                if !self.private {
+                    self.imported = self.import_store.clear_history()?;
+                }
                 self.repaint();
                 Ok(())
             }
@@ -1551,11 +1751,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     WM_MOUSELEAVE => {
                         app.set_caption_hover(None);
                         app.set_tab_hover(None);
+                        app.set_toolbar_hover(None);
                         Ok(())
                     }
                     WM_NCMOUSEMOVE => {
                         app.set_caption_hover(None);
                         app.set_tab_hover(None);
+                        app.set_toolbar_hover(None);
                         return DefWindowProcW(hwnd, message, wp, lp);
                     }
                     WM_TIMER if wp == CAPTION_HOVER_TIMER => {

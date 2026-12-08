@@ -30,6 +30,7 @@ pub(crate) enum Glyph {
     Access,
     Reset,
     Arrow,
+    ChevronDown,
     Check,
     Fullscreen,
     Minus,
@@ -163,6 +164,7 @@ impl Glyph {
                 "M3 3v5h5",
             ],
             Self::Arrow => &["m9 18 6-6-6-6"],
+            Self::ChevronDown => &["m6 9 6 6 6-6"],
             Self::Check => &["M20 6 9 17l-5-5"],
             Self::Fullscreen => &[
                 "M8 3H5a2 2 0 0 0-2 2v3",

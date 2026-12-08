@@ -58,6 +58,21 @@ impl SearchEngine {
         url.query_pairs_mut().append_pair("q", query);
         url
     }
+
+    pub fn from_template(template: &str) -> Option<Self> {
+        let url = Url::parse(template).ok()?;
+        let host = url.host_str()?.trim_start_matches("www.");
+        Self::ALL.into_iter().find(|engine| {
+            Url::parse(engine.endpoint())
+                .ok()
+                .and_then(|endpoint| {
+                    endpoint
+                        .host_str()
+                        .map(|value| value.trim_start_matches("www.") == host)
+                })
+                .unwrap_or(false)
+        })
+    }
 }
 
 pub struct SearchPreference {

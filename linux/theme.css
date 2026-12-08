@@ -1,7 +1,9 @@
 .lume { background: #1e2020; color: #e8ebeb; font-family: "Inter", "Noto Sans", sans-serif; font-size: 14px; }
 .lume .toolbar { padding: 6px 12px; background: #1e2020; }
 .lume button, .lume .address, .lume combobox button { background: #303333; background-image: none; color: #edf0f0; border: 1px solid #494c4c; border-radius: 7px; text-shadow: none; }
-.lume .toolbar button, .lume .tab-close { transition: background-color 120ms ease-out; }
+.lume .toolbar button { transition: background-color 120ms ease-out, box-shadow 120ms ease-out; }
+.lume .toolbar button:hover:not(:disabled) { box-shadow: 0 2px 4px rgba(0, 0, 0, 0.42); }
+.lume .tab-close { transition: background-color 120ms ease-out; }
 .lume button:hover { background-color: #3b3e3e; }
 .lume button:disabled { color: #868c8c; }
 .lume button:disabled image { opacity: 0.45; }
@@ -25,3 +27,6 @@
 }
 .lume .settings .settings-title { font-size: 22px; }
 .lume .setting { background: #303333; border-radius: 8px; padding: 12px; }
+.lume.import-dialog label { color: #edf0f0; }
+.lume.import-dialog label:disabled { color: #868c8c; }
+.lume.import-dialog .import-submit:not(:disabled) { background: #bac3ff; color: #191e39; }

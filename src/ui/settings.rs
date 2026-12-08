@@ -5,7 +5,10 @@ use super::{
     glyph::{self, Glyph},
     paint::{Theme, fill, inside, rect, rounded},
 };
-use crate::preferences::{BrowserLayout, Switch};
+use crate::{
+    import_data::Item,
+    preferences::{BrowserLayout, Switch},
+};
 
 pub(super) const BACKGROUND: u32 = 0x001c1c1a;
 const CARD: u32 = 0x00262523;
@@ -35,6 +38,9 @@ pub(super) enum Section {
     About,
     Engines,
     History,
+    Import,
+    ImportedBookmarks,
+    ImportedHistory,
 }
 
 impl Section {
@@ -74,6 +80,9 @@ impl Section {
             About => ("About Lume", "help", Glyph::Info),
             Engines => ("Manage search engines", "searchEngines", Glyph::Find),
             History => ("History", "history", Glyph::History),
+            Import => ("Import browser data", "import", Glyph::Download),
+            ImportedBookmarks => ("Imported bookmarks", "importedBookmarks", Glyph::Star),
+            ImportedHistory => ("Imported history", "importedHistory", Glyph::History),
         }
     }
 
@@ -92,15 +101,21 @@ impl Section {
         let path = address.strip_prefix("lume://settings/")?;
         Self::NAV
             .into_iter()
-            .chain([Self::Engines, Self::History])
+            .chain([
+                Self::Engines,
+                Self::History,
+                Self::Import,
+                Self::ImportedBookmarks,
+                Self::ImportedHistory,
+            ])
             .find(|section| section.path().eq_ignore_ascii_case(path))
     }
 
     fn sidebar(self) -> Self {
-        if self == Self::Engines {
-            Self::Search
-        } else {
-            self
+        match self {
+            Self::Engines => Self::Search,
+            Self::Import => Self::Profiles,
+            _ => self,
         }
     }
 }
@@ -117,6 +132,11 @@ pub(super) enum Action {
     DefaultApps,
     Reset,
     OpenHistory(usize),
+    Import,
+    ImportSource,
+    ImportItem(Item),
+    ImportedPage(usize),
+    OpenImported(bool, usize),
 }
 
 struct Tile {
@@ -133,6 +153,9 @@ enum Control {
     Toggle(Switch),
     Layouts,
     SearchChoice,
+    ImportSource,
+    ImportCheck(Item, bool, bool),
+    ImportActions(bool),
 }
 
 impl Tile {
@@ -256,7 +279,7 @@ fn groups(app: &App) -> Vec<Group> {
             vec![
                 link(
                     "Clear browsing data",
-                    "Clear session history, cookies, and cache",
+                    "Clear browsing history, cookies, and cache",
                     Glyph::Trash,
                     Action::ClearData,
                 ),
@@ -283,13 +306,73 @@ fn groups(app: &App) -> Vec<Group> {
                 Button("Open", Action::Downloads),
             )],
         )],
-        Profiles => vec![Group(
-            "Profiles",
-            vec![text(
+        Profiles => {
+            let mut rows = vec![text(
                 "Local profile",
                 "This profile is stored in your Windows user account",
-            )],
-        )],
+            )];
+            if !app.private {
+                rows.extend([
+                    Tile::new(
+                        "Import browser data",
+                        crate::import_data::IMPORT_DETAIL,
+                        Button("Open", Action::Section(Import)),
+                    ),
+                    link(
+                        "Imported bookmarks",
+                        "",
+                        Glyph::Star,
+                        Action::Section(ImportedBookmarks),
+                    ),
+                    link(
+                        "Imported history",
+                        "",
+                        Glyph::History,
+                        Action::Section(ImportedHistory),
+                    ),
+                ]);
+            }
+            vec![Group("Profiles", rows)]
+        }
+        Import => {
+            let Some(source) = app
+                .import_sources
+                .get(app.import_source)
+                .filter(|_| !app.private)
+            else {
+                return vec![Group(
+                    "Import browser data",
+                    vec![text("Open a regular window to import browser data.", "")],
+                )];
+            };
+            let rows = Item::ALL
+                .into_iter()
+                .map(|item| {
+                    let available = source.kind.supports(item);
+                    Tile::new(
+                        item.label(),
+                        "",
+                        ImportCheck(
+                            item,
+                            available,
+                            available && app.import_selection.enabled(item),
+                        ),
+                    )
+                })
+                .chain([Tile::new(
+                    "",
+                    "",
+                    ImportActions(app.import_selection.any(source.kind)),
+                )])
+                .collect();
+            vec![
+                Group(
+                    "Import from",
+                    vec![Tile::new(&source.label, "", ImportSource)],
+                ),
+                Group("Select items to import", rows),
+            ]
+        }
         DefaultBrowser => vec![Group(
             "Default browser",
             vec![Tile::new(
@@ -353,7 +436,7 @@ fn groups(app: &App) -> Vec<Group> {
             ],
         )],
         History => {
-            let entries = if app.history.is_empty() {
+            let mut entries = if app.history.is_empty() {
                 vec![text(
                     "Session history",
                     "Pages visited in this window appear here",
@@ -373,7 +456,62 @@ fn groups(app: &App) -> Vec<Group> {
                     })
                     .collect()
             };
+            if !app.private {
+                entries.insert(
+                    0,
+                    link(
+                        "Imported history",
+                        "",
+                        Glyph::History,
+                        Action::Section(ImportedHistory),
+                    ),
+                );
+            }
             vec![Group("History", entries)]
+        }
+        ImportedBookmarks | ImportedHistory => {
+            const PAGE_SIZE: usize = 100;
+            let bookmarks = active == ImportedBookmarks;
+            let entries = if bookmarks {
+                &app.imported.bookmarks
+            } else {
+                &app.imported.history
+            };
+            if app.private || entries.is_empty() {
+                return vec![Group(active.title(), vec![text("No imported entries", "")])];
+            }
+            let page = app.import_page.min((entries.len() - 1) / PAGE_SIZE);
+            let start = page * PAGE_SIZE;
+            let end = (start + PAGE_SIZE).min(entries.len());
+            let count = format!("{}–{} of {}", start + 1, end, entries.len());
+            let mut controls = vec![Tile::new(count, "", Text)];
+            if page > 0 {
+                controls.push(Tile::new(
+                    "Previous page",
+                    "",
+                    Button("Previous", Action::ImportedPage(page - 1)),
+                ));
+            }
+            if end < entries.len() {
+                controls.push(Tile::new(
+                    "Next page",
+                    "",
+                    Button("Next", Action::ImportedPage(page + 1)),
+                ));
+            }
+            let items = entries[start..end]
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| {
+                    Tile::link(
+                        &entry.name,
+                        entry.description(),
+                        active.info().2,
+                        Action::OpenImported(bookmarks, start + index),
+                    )
+                })
+                .collect();
+            vec![Group(active.title(), controls), Group("Entries", items)]
         }
     }
 }
@@ -443,7 +581,7 @@ impl View {
         let groups = if query.is_empty() {
             groups(app)
         } else {
-            let matches: Vec<_> = Section::NAV
+            let mut matches: Vec<_> = Section::NAV
                 .into_iter()
                 .filter(|section| {
                     section.title().to_lowercase().contains(&query)
@@ -458,6 +596,17 @@ impl View {
                     )
                 })
                 .collect();
+            if !app.private && "import browser data".contains(&query) {
+                matches.insert(
+                    0,
+                    Tile::link(
+                        "Import browser data",
+                        crate::import_data::IMPORT_DETAIL,
+                        Glyph::Profile,
+                        Action::Section(Section::Import),
+                    ),
+                );
+            }
             vec![Group(
                 "Search results",
                 if matches.is_empty() {
@@ -531,6 +680,17 @@ impl View {
         inside(self.search, x, y)
     }
 
+    fn import_source_rect(&self, area: RECT) -> RECT {
+        let left = area.left + self.s(19);
+        let right = (left + self.s(320)).min(area.right - self.s(19));
+        rect(left, area.top + self.s(7), right, area.bottom - self.s(7))
+    }
+
+    pub fn import_source_anchor(&self) -> RECT {
+        let top = self.main.top - self.scroll + self.s(45);
+        self.import_source_rect(rect(self.main.left, top, self.main.right, top + self.s(49)))
+    }
+
     pub fn click(&self, x: i32, y: i32) -> Option<Action> {
         if self.nav_contains(x, y) {
             return self
@@ -554,14 +714,28 @@ impl View {
                 result = match tile.control {
                     Control::Link(action) | Control::Button(_, action) => Some(action),
                     Control::SearchChoice => Some(Action::SearchEngine),
+                    Control::ImportSource => Some(Action::ImportSource),
                     Control::Toggle(field) => Some(Action::Toggle(field)),
+                    Control::ImportCheck(item, true, _) => Some(Action::ImportItem(item)),
+                    Control::ImportActions(enabled) => {
+                        if x >= area.right - self.s(183) && x <= area.right - self.s(103) {
+                            Some(Action::Section(Section::Profiles))
+                        } else if enabled
+                            && x >= area.right - self.s(100)
+                            && x <= area.right - self.s(20)
+                        {
+                            Some(Action::Import)
+                        } else {
+                            None
+                        }
+                    }
                     Control::Layouts => self
                         .layout_cards(area)
                         .into_iter()
                         .zip(BrowserLayout::ALL)
                         .find(|(bounds, _)| inside(*bounds, x, y))
                         .map(|(_, mode)| Action::Layout(mode)),
-                    Control::Text => None,
+                    Control::Text | Control::ImportCheck(_, false, _) => None,
                 };
             }
         });
@@ -735,7 +909,14 @@ impl View {
                 self.draw_layouts(dc, app, area);
                 continue;
             }
-            let left = card.left + s(if row.icon.is_some() { 56 } else { 20 });
+            let left = card.left
+                + s(
+                    if row.icon.is_some() || matches!(row.control, Control::ImportCheck(..)) {
+                        56
+                    } else {
+                        20
+                    },
+                );
             let left_controls = matches!(
                 row.control,
                 Control::Button(..) | Control::Toggle(_) | Control::Link(_)
@@ -751,12 +932,41 @@ impl View {
                     SUBTEXT,
                 );
             }
-            if row.detail.is_empty() {
+            if matches!(row.control, Control::ImportSource) {
+                let picker = self.import_source_rect(area);
+                rounded(dc, picker, s(8), SEARCH_FIELD, LINE);
+                theme.text(
+                    dc,
+                    &row.label,
+                    rect(
+                        picker.left + s(12),
+                        picker.top,
+                        picker.right - s(34),
+                        picker.bottom,
+                    ),
+                    TEXT,
+                    theme.tab,
+                    DT_LEFT,
+                );
+                glyph::draw(
+                    dc,
+                    Glyph::ChevronDown,
+                    picker.right - s(17),
+                    area.top + height / 2,
+                    s(15),
+                    SUBTEXT,
+                );
+            } else if row.detail.is_empty() {
+                let color = if matches!(row.control, Control::ImportCheck(_, false, _)) {
+                    0x0085807e
+                } else {
+                    TEXT
+                };
                 theme.text(
                     dc,
                     &row.label,
                     rect(left, area.top, right, area.bottom),
-                    TEXT,
+                    color,
                     theme.tab,
                     DT_LEFT,
                 );
@@ -818,6 +1028,50 @@ impl View {
                 ),
                 Control::Button(label, _) => {
                     self.button(dc, theme, label, area, area.top + height / 2)
+                }
+                Control::ImportCheck(_, available, checked) => {
+                    let x = card.left + s(29);
+                    let y = area.top + height / 2;
+                    let border = if available { ACCENT } else { LINE };
+                    rounded(
+                        dc,
+                        rect(x - s(8), y - s(8), x + s(8), y + s(8)),
+                        s(4),
+                        if checked { ACCENT } else { CARD },
+                        border,
+                    );
+                    if checked {
+                        glyph::draw(dc, Glyph::Check, x, y, s(13), BLUE);
+                    }
+                }
+                Control::ImportActions(enabled) => {
+                    let y = area.top + height / 2;
+                    let cancel = rect(area.left, area.top, area.right - s(83), area.bottom);
+                    self.button(dc, theme, "Cancel", cancel, y);
+                    if enabled {
+                        let button = rect(
+                            area.right - s(100),
+                            y - s(18),
+                            area.right - s(20),
+                            y + s(18),
+                        );
+                        rounded(dc, button, s(12), ACCENT, ACCENT);
+                        theme.text(dc, "Import", button, BLUE, theme.tab, DT_CENTER);
+                    } else {
+                        theme.text(
+                            dc,
+                            "Import",
+                            rect(
+                                area.right - s(95),
+                                area.top,
+                                area.right - s(12),
+                                area.bottom,
+                            ),
+                            0x0085807e,
+                            theme.tab,
+                            DT_CENTER,
+                        );
+                    }
                 }
                 Control::SearchChoice => {
                     let y = area.bottom - s(28);

@@ -88,6 +88,18 @@ pub(super) struct Layout {
 }
 
 impl Layout {
+    pub(super) fn toolbar_buttons(&self) -> [RECT; 7] {
+        [
+            self.back,
+            self.forward,
+            self.reload,
+            self.shield,
+            self.extensions,
+            self.profile,
+            self.menu,
+        ]
+    }
+
     pub(super) fn tab_at(&self, x: i32, y: i32) -> Option<&TabLayout> {
         self.tabs.iter().find(|tab| {
             inside(tab.area, x, y)
@@ -586,6 +598,25 @@ impl Theme {
 
     fn toolbar(&self, dc: HDC, app: &App, layout: &Layout, tab: &Tab) {
         let s = |value| self.s(value);
+        if let Some(index) = app.hovered_toolbar_button {
+            let surface = inset(layout.toolbar_buttons()[index], s(3));
+            let mut shadow = inset(surface, -s(1));
+            shadow.top += s(1);
+            shadow.bottom += s(2);
+            let outer_shade = blend(FRAME, rgb(9, 10, 10), 80);
+            rounded(dc, shadow, s(11), outer_shade, outer_shade);
+            let shade = rgb(19, 20, 20);
+            let inner = rect(
+                surface.left,
+                surface.top + s(2),
+                surface.right,
+                surface.bottom + s(2),
+            );
+            rounded(dc, inner, s(9), shade, shade);
+            let tint = rgb(51, 54, 54);
+            rounded(dc, surface, s(9), tint, tint);
+        }
+
         let mut back = windows::core::BOOL(0);
         let mut forward = windows::core::BOOL(0);
         if let Some(page) = &tab.page {

@@ -6,6 +6,7 @@ mod blocking;
 #[cfg(windows)]
 mod browser;
 mod icon_paths;
+mod import_data;
 mod preferences;
 mod search;
 mod shortcuts;

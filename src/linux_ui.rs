@@ -20,6 +20,7 @@ use webkit2gtk::{
 use crate::{
     address::{interpret_address, web_url},
     icon_paths::Glyph,
+    import_data::{self, IMPORT_DETAIL, Item, PICK_PROFILE, Selection, SourceKind, Store},
     preferences::{Preferences, Switch},
     search::{SearchEngine, SearchPreference},
     shortcuts::Shortcuts,
@@ -119,6 +120,7 @@ struct Browser {
     search: RefCell<SearchPreference>,
     preferences: RefCell<Preferences>,
     shortcuts: Shortcuts,
+    import_store: Store,
 }
 
 impl Browser {
@@ -206,6 +208,7 @@ impl Browser {
             search: RefCell::new(SearchPreference::load(data)),
             preferences: RefCell::new(Preferences::load(data)),
             shortcuts: Shortcuts::load(data),
+            import_store: Store::new(data),
         });
 
         let popover = gtk::Popover::new(Some(&menu));
@@ -639,8 +642,258 @@ impl Browser {
             glib::Propagation::Proceed
         });
         panel.add(&setting("Use Brave ad blocking in new tabs", &blocking));
+        let import = control("Open", IMPORT_DETAIL);
+        let this = Rc::downgrade(self);
+        import.connect_clicked(move |_| {
+            if let Some(this) = this.upgrade() {
+                match this.import_browser_data() {
+                    Ok(Some(message)) => {
+                        let selected = SearchEngine::ALL
+                            .iter()
+                            .position(|option| *option == this.search.borrow().engine);
+                        engine.set_active(selected.map(|index| index as u32));
+                        this.import_message(&message, gtk::MessageType::Info);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        this.import_message(&format!("{error:#}"), gtk::MessageType::Error)
+                    }
+                }
+            }
+        });
+        panel.add(&setting("Import browser data", &import));
+        for (label, bookmarks) in [("Imported bookmarks", true), ("Imported history", false)] {
+            let view = gtk::Button::with_label("Open");
+            let this = Rc::downgrade(self);
+            view.connect_clicked(move |_| {
+                if let Some(this) = this.upgrade()
+                    && let Err(error) = this.show_imported(bookmarks)
+                {
+                    this.import_message(&format!("{error:#}"), gtk::MessageType::Error);
+                }
+            });
+            panel.add(&setting(label, &view));
+        }
         scroll.add(&panel);
         tab.page.pack_start(&scroll, true, true, 0);
+    }
+
+    fn import_message(&self, message: &str, kind: gtk::MessageType) {
+        let dialog = gtk::MessageDialog::new(
+            Some(&self.window),
+            gtk::DialogFlags::MODAL,
+            kind,
+            gtk::ButtonsType::Close,
+            message,
+        );
+        dialog.run();
+        dialog.close();
+    }
+
+    fn import_browser_data(&self) -> Result<Option<String>> {
+        let sources = Rc::new(import_data::sources());
+        let dialog = gtk::Dialog::with_buttons(
+            Some("Import browser data"),
+            Some(&self.window),
+            gtk::DialogFlags::MODAL,
+            &[
+                ("Cancel", gtk::ResponseType::Cancel),
+                ("Import", gtk::ResponseType::Accept),
+            ],
+        );
+        dialog.style_context().add_class("lume");
+        dialog.style_context().add_class("import-dialog");
+        dialog.set_default_size(445, -1);
+        dialog.set_default_response(gtk::ResponseType::Accept);
+        if let Some(button) = dialog.widget_for_response(gtk::ResponseType::Accept) {
+            button.style_context().add_class("import-submit");
+        }
+        let panel = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        panel.set_border_width(20);
+        let picker = gtk::ComboBoxText::new();
+        for source in sources.iter() {
+            picker.append_text(&source.label);
+        }
+        panel.add(&setting("Import from", &picker));
+        let label = gtk::Label::new(Some("Select items to import"));
+        label.set_halign(gtk::Align::Start);
+        panel.add(&label);
+        let choices = Item::ALL.map(|item| {
+            let check = gtk::CheckButton::with_label(item.label());
+            check.set_active(true);
+            panel.add(&check);
+            check
+        });
+        let weak_dialog = dialog.downgrade();
+        let weak_checks = choices.each_ref().map(|check| check.downgrade());
+        let options = Rc::clone(&sources);
+        let update = move |picker: &gtk::ComboBoxText| {
+            if let (Some(dialog), Some(index)) = (weak_dialog.upgrade(), picker.active()) {
+                let kind = options[index as usize].kind;
+                let mut can_import = false;
+                for (item, check) in Item::ALL.into_iter().zip(&weak_checks) {
+                    if let Some(check) = check.upgrade() {
+                        let available = kind.supports(item);
+                        can_import |= available && check.is_active();
+                        check.set_sensitive(available);
+                    }
+                }
+                dialog.set_response_sensitive(gtk::ResponseType::Accept, can_import);
+            }
+        };
+        picker.connect_changed(update.clone());
+        for check in &choices {
+            let picker = picker.downgrade();
+            let update = update.clone();
+            check.connect_toggled(move |_| {
+                if let Some(picker) = picker.upgrade() {
+                    update(&picker);
+                }
+            });
+        }
+        picker.set_active(Some(0));
+        dialog.content_area().add(&panel);
+        dialog.show_all();
+        let response = dialog.run();
+        let index = picker.active().map(|index| index as usize);
+        let mut selection = Selection::default();
+        for (item, check) in Item::ALL.into_iter().zip(&choices) {
+            selection.set(item, check.is_sensitive() && check.is_active());
+        }
+        dialog.close();
+        let Some(source) = index.and_then(|index| sources.get(index)) else {
+            return Ok(None);
+        };
+        if response != gtk::ResponseType::Accept || !selection.any(source.kind) {
+            return Ok(None);
+        }
+        let path = source
+            .path
+            .clone()
+            .or_else(|| self.choose_import_path(source.kind));
+        let Some(path) = path else { return Ok(None) };
+        let (_, message) = if source.kind == SourceKind::Html {
+            self.import_store.import_html(&path)?
+        } else {
+            self.import_store
+                .import(&path, &mut self.search.borrow_mut(), selection)?
+        };
+        Ok(Some(message))
+    }
+
+    fn choose_import_path(&self, kind: SourceKind) -> Option<PathBuf> {
+        let html = kind == SourceKind::Html;
+        let action = if html {
+            gtk::FileChooserAction::Open
+        } else {
+            gtk::FileChooserAction::SelectFolder
+        };
+        let dialog =
+            gtk::FileChooserDialog::new(Some("Import browser data"), Some(&self.window), action);
+        dialog.add_buttons(&[
+            ("Cancel", gtk::ResponseType::Cancel),
+            ("Import", gtk::ResponseType::Accept),
+        ]);
+        dialog.set_modal(true);
+        dialog.set_show_hidden(true);
+        if html {
+            let filter = gtk::FileFilter::new();
+            filter.set_name(Some("Bookmarks HTML files"));
+            filter.add_mime_type("text/html");
+            filter.add_pattern("*.html");
+            filter.add_pattern("*.htm");
+            dialog.add_filter(filter);
+        } else {
+            let hint = gtk::Label::new(Some(PICK_PROFILE));
+            hint.set_line_wrap(true);
+            hint.set_max_width_chars(90);
+            hint.show();
+            dialog.set_extra_widget(&hint);
+        }
+        let path = (dialog.run() == gtk::ResponseType::Accept)
+            .then(|| dialog.filename())
+            .flatten();
+        dialog.close();
+        path
+    }
+
+    fn show_imported(self: &Rc<Self>, bookmarks: bool) -> Result<()> {
+        let saved = self.import_store.load()?;
+        let (title, entries) = if bookmarks {
+            ("Imported bookmarks", saved.bookmarks)
+        } else {
+            ("Imported history", saved.history)
+        };
+        if entries.is_empty() {
+            self.import_message("No imported entries.", gtk::MessageType::Info);
+            return Ok(());
+        }
+        let dialog = gtk::Dialog::with_buttons(
+            Some(title),
+            Some(&self.window),
+            gtk::DialogFlags::MODAL,
+            &[("Close", gtk::ResponseType::Close)],
+        );
+        if !bookmarks {
+            dialog.add_button("Clear history…", gtk::ResponseType::Other(1));
+        }
+        dialog.set_default_size(710, 440);
+        let model = gtk::ListStore::new(&[String::static_type(); 3]);
+        for entry in entries {
+            model.insert_with_values(
+                None,
+                &[(0, &entry.name), (1, &entry.description()), (2, &entry.url)],
+            );
+        }
+        let list = gtk::TreeView::with_model(&model);
+        list.set_search_column(0);
+        for (index, label) in ["Title", "Address"].into_iter().enumerate() {
+            let column = gtk::TreeViewColumn::new();
+            column.set_title(label);
+            column.set_resizable(true);
+            let cell = gtk::CellRendererText::new();
+            cell.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            column.set_min_width(180);
+            TreeViewColumnExt::pack_start(&column, &cell, true);
+            TreeViewColumnExt::add_attribute(&column, &cell, "text", index as i32);
+            list.append_column(&column);
+        }
+        let weak_dialog = dialog.downgrade();
+        list.connect_row_activated(move |_, _, _| {
+            if let Some(dialog) = weak_dialog.upgrade() {
+                dialog.response(gtk::ResponseType::Accept);
+            }
+        });
+        dialog.add_button("Open", gtk::ResponseType::Accept);
+        let scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+        scroll.add(&list);
+        dialog.content_area().pack_start(&scroll, true, true, 0);
+        dialog.show_all();
+        let response = dialog.run();
+        let selected = list.selection().selected().and_then(|(model, row)| {
+            let url = model.value(&row, 2).get::<String>().ok()?;
+            web_url(&url)
+        });
+        dialog.close();
+        if response == gtk::ResponseType::Accept
+            && let Some(url) = selected
+        {
+            self.navigate(url.as_str());
+        } else if response == gtk::ResponseType::Other(1) {
+            let confirm = gtk::MessageDialog::new(
+                Some(&self.window),
+                gtk::DialogFlags::MODAL,
+                gtk::MessageType::Question,
+                gtk::ButtonsType::OkCancel,
+                "Clear imported history?",
+            );
+            let clear = confirm.run() == gtk::ResponseType::Ok;
+            confirm.close();
+            if clear {
+                self.import_store.clear_history()?;
+            }
+        }
+        Ok(())
     }
 }
 
