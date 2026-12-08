@@ -12,9 +12,10 @@ use super::{
     popup::{self, Choice, Row},
     wide,
 };
+#[cfg(not(feature = "embedded-chromium"))]
+use crate::browser::{ContextEntry, PageMenu};
 use crate::{
     address::web_url,
-    browser::{ContextEntry, PageMenu},
     shortcuts::{Shortcut, Shortcuts},
 };
 
@@ -192,6 +193,7 @@ impl App {
         self.run_menu_choice(popup::show(self.window, area, items, 282))
     }
 
+    #[cfg(not(feature = "embedded-chromium"))]
     pub(super) fn show_page_menu(&self, menu: &mut PageMenu, left: i32, top: i32) {
         let rows = page_context_rows(std::mem::take(&mut menu.entries));
         let x = left + menu.x;
@@ -363,6 +365,7 @@ impl App {
     }
 }
 
+#[cfg(not(feature = "embedded-chromium"))]
 fn page_context_rows(entries: Vec<ContextEntry>) -> Vec<Row> {
     entries
         .into_iter()

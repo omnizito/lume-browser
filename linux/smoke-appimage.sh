@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-image=$(realpath "${1:-dist/Lume-x86_64.AppImage}")
+image=$(realpath "${1:-dist/Lume-Chromium-x86_64.AppImage}")
 base=$(mktemp -d "${TMPDIR:-/tmp}/lume-smoke.XXXXXXXX")
 server=
 browser=
@@ -21,7 +21,7 @@ from pathlib import Path
 
 root = Path(sys.argv[1])
 page = b'''<!doctype html><meta charset=utf-8><title>Lume smoke test</title>
-<h1>Lume smoke test</h1><p>Rendering and request blocking in WebKitGTK.</p>
+<h1>Lume smoke test</h1><p>Rendering and request blocking in Lume.</p>
 <script src=/content.js></script><script src=/ads/cbr.js></script>
 <script>document.title = window.normal && !window.ad ? 'Lume Linux OK' : 'Lume Linux FAIL';</script>'''
 

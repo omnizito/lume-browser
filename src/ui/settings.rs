@@ -292,11 +292,19 @@ fn groups(app: &App) -> Vec<Group> {
         )],
         Performance => vec![Group(
             "Memory",
-            vec![Tile::toggle(
-                "Memory saver",
-                "Reduce memory use in background tabs",
-                Switch::SaveMemory,
-            )],
+            vec![
+                #[cfg(feature = "embedded-chromium")]
+                text(
+                    "Chromium",
+                    "Browser memory is managed by the Chromium engine",
+                ),
+                #[cfg(not(feature = "embedded-chromium"))]
+                Tile::toggle(
+                    "Memory saver",
+                    "Reduce memory use in background tabs",
+                    Switch::SaveMemory,
+                ),
+            ],
         )],
         Downloads => vec![Group(
             "Downloads",
@@ -407,7 +415,15 @@ fn groups(app: &App) -> Vec<Group> {
         System => vec![Group(
             "System",
             vec![
-                text("Microsoft Edge WebView2", "Engine used to render web pages"),
+                text(
+                    if cfg!(feature = "embedded-chromium") {
+                        "Chromium"
+                    } else {
+                        "Microsoft Edge WebView2"
+                    },
+                    "Engine used to render web pages",
+                ),
+                #[cfg(not(feature = "embedded-chromium"))]
                 Tile::toggle("Memory saver", "", Switch::SaveMemory),
             ],
         )],

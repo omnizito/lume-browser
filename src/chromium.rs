@@ -1,0 +1,418 @@
+//! Chromium Embedded Framework runtime and tab callbacks shared by both desktops.
+use std::{
+    cell::OnceCell,
+    collections::VecDeque,
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed},
+    },
+};
+
+use anyhow::{Context, Result, ensure};
+use cef::*;
+
+use crate::{address::web_url, blocking::filter_engine};
+
+thread_local! {
+    static FILTERS: OnceCell<adblock::Engine> = const { OnceCell::new() };
+}
+static LIVE_BROWSERS: AtomicUsize = AtomicUsize::new(0);
+static RELAUNCHES: Mutex<VecDeque<Option<String>>> = Mutex::new(VecDeque::new());
+
+#[cfg(windows)]
+type NativeKey = cef::sys::MSG;
+#[cfg(target_os = "linux")]
+type NativeKey = cef::sys::XEvent;
+
+pub struct Runtime;
+
+impl Runtime {
+    pub fn execute_child(args: &MainArgs, sandbox: *mut u8) -> Option<i32> {
+        api_hash(sys::CEF_API_VERSION_LAST, 0);
+        let code = execute_process(Some(args), None, sandbox);
+        (code >= 0).then_some(code)
+    }
+
+    pub fn start(args: &MainArgs, sandbox: *mut u8, profile: &Path) -> Result<Option<Self>> {
+        #[cfg(windows)]
+        ensure!(
+            !sandbox.is_null(),
+            "Launch Lume from the Chromium bootstrap executable shipped with it"
+        );
+        std::fs::create_dir_all(profile)?;
+        let profile = std::path::absolute(profile)?;
+        let cache = CefString::from(
+            profile
+                .to_str()
+                .context("Unsupported Chromium profile path")?,
+        );
+        let settings = Settings {
+            root_cache_path: cache.clone(),
+            cache_path: cache,
+            persist_session_cookies: 1,
+            command_line_args_disabled: 1,
+            locale: CefString::from("en-US"),
+            log_severity: LogSeverity::WARNING,
+            external_message_pump: 1,
+            ..Default::default()
+        };
+        let mut app = ChromiumApp::new();
+        if initialize(Some(args), Some(&settings), Some(&mut app), sandbox) == 1 {
+            return Ok(Some(Self));
+        }
+        let code = get_exit_code();
+        ensure!(
+            code == sys::cef_resultcode_t::CEF_RESULT_CODE_NORMAL_EXIT_PROCESS_NOTIFIED as i32,
+            "Chromium could not start (exit code {code})"
+        );
+        Ok(None)
+    }
+}
+
+pub fn take_relaunch() -> Option<Option<String>> {
+    RELAUNCHES.lock().ok()?.pop_front()
+}
+
+wrap_app! {
+    struct ChromiumApp;
+    impl App {
+        fn on_before_command_line_processing(&self, process_type: Option<&CefString>, command: Option<&mut CommandLine>) {
+            if process_type.is_none_or(|value| value.to_string().is_empty())
+                && let Some(command) = command {
+                #[cfg(target_os = "linux")]
+                command.append_switch_with_value(Some(&CefString::from("ozone-platform")), Some(&CefString::from("x11")));
+                // Allow positional web URLs to reach the running instance while CEF's
+                // command-line switches remain disabled.
+                if let Some(url) = std::env::args().skip(1).find_map(|value| web_url(&value)) {
+                    command.append_argument(Some(&CefString::from(url.as_str())));
+                }
+            }
+        }
+
+        fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
+            Some(ChromiumProcess::new())
+        }
+    }
+}
+
+wrap_browser_process_handler! {
+    struct ChromiumProcess;
+    impl BrowserProcessHandler {
+        fn on_already_running_app_relaunch(&self, command: Option<&mut CommandLine>, _directory: Option<&CefString>) -> i32 {
+            let mut arguments = CefStringList::new();
+            if let Some(command) = command {
+                command.arguments(Some(&mut arguments));
+            }
+            if let Ok(mut relaunches) = RELAUNCHES.lock() {
+                let url = arguments.into_iter().find_map(|value| web_url(&value.to_string()));
+                relaunches.push_back(url.map(Into::into));
+            }
+            1
+        }
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        while LIVE_BROWSERS.load(Relaxed) != 0 {
+            do_message_loop_work();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        shutdown();
+    }
+}
+
+pub enum Event {
+    Changed,
+    Open(String),
+    Shortcut { key: i32, modifiers: u32 },
+}
+
+#[derive(Default)]
+pub struct State {
+    pub enabled: AtomicBool,
+    pub blocked: AtomicU32,
+    pub loading: AtomicBool,
+    pub ready: AtomicBool,
+    events: Mutex<VecDeque<Event>>,
+    title: Mutex<String>,
+}
+
+impl State {
+    fn post(&self, event: Event) {
+        if let Ok(mut events) = self.events.lock() {
+            if matches!(event, Event::Changed)
+                && events.iter().any(|item| matches!(item, Event::Changed))
+            {
+                return;
+            }
+            events.push_back(event);
+        }
+    }
+
+    pub fn take_events(&self) -> VecDeque<Event> {
+        self.events
+            .lock()
+            .map(|mut events| std::mem::take(&mut *events))
+            .unwrap_or_default()
+    }
+}
+
+pub struct Page {
+    pub browser: Browser,
+    pub state: Arc<State>,
+}
+
+impl Page {
+    pub fn create(window: WindowInfo, context: &mut RequestContext, enabled: bool) -> Result<Self> {
+        let state = Arc::new(State::default());
+        state.enabled.store(enabled, Relaxed);
+        let mut client = TabClient::new(Arc::clone(&state));
+        let settings = BrowserSettings {
+            background_color: 0xff242626,
+            ..Default::default()
+        };
+        let browser = browser_host_create_browser_sync(
+            Some(&window),
+            Some(&mut client),
+            Some(&CefString::from("about:blank")),
+            Some(&settings),
+            None,
+            Some(context),
+        )
+        .context("Chromium could not create a tab")?;
+        Ok(Self { browser, state })
+    }
+
+    pub fn navigate(&self, url: &str) -> Result<()> {
+        let url = web_url(url).context("Enter a valid HTTP or HTTPS address")?;
+        let frame = self
+            .browser
+            .main_frame()
+            .context("Chromium has no active document")?;
+        frame.load_url(Some(&CefString::from(url.as_str())));
+        Ok(())
+    }
+
+    pub fn title(&self) -> String {
+        self.state
+            .title
+            .lock()
+            .map(|title| title.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn uri(&self) -> Option<String> {
+        self.browser
+            .main_frame()
+            .map(|frame| CefString::from(&frame.url()).to_string())
+    }
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        if self.browser.is_valid() != 0
+            && let Some(host) = self.browser.host()
+        {
+            host.close_browser(1);
+        }
+    }
+}
+
+wrap_client! {
+    struct TabClient { state: Arc<State> }
+    impl Client {
+        fn display_handler(&self) -> Option<DisplayHandler> { Some(TabDisplay::new(self.state.clone())) }
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> { Some(TabLife::new(self.state.clone())) }
+        fn load_handler(&self) -> Option<LoadHandler> { Some(TabLoad::new(self.state.clone())) }
+        fn request_handler(&self) -> Option<RequestHandler> { Some(TabRequests::new(self.state.clone())) }
+        fn keyboard_handler(&self) -> Option<KeyboardHandler> { Some(TabKeyboard::new(self.state.clone())) }
+        fn download_handler(&self) -> Option<DownloadHandler> { Some(TabDownloads::new()) }
+    }
+}
+
+wrap_display_handler! {
+    struct TabDisplay { state: Arc<State> }
+    impl DisplayHandler {
+        fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
+            if let Some(title) = title && let Ok(mut current) = self.state.title.lock() {
+                *current = title.to_string();
+                self.state.post(Event::Changed);
+            }
+        }
+
+        fn on_address_change(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _url: Option<&CefString>) {
+            if frame.is_some_and(|frame| frame.is_main() != 0) {
+                self.state.post(Event::Changed);
+            }
+        }
+    }
+}
+
+wrap_life_span_handler! {
+    struct TabLife { state: Arc<State> }
+    impl LifeSpanHandler {
+        fn on_after_created(&self, _browser: Option<&mut Browser>) {
+            LIVE_BROWSERS.fetch_add(1, Relaxed);
+        }
+
+        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            LIVE_BROWSERS.fetch_sub(1, Relaxed);
+        }
+
+        fn on_before_popup(
+            &self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, _popup_id: i32,
+            target_url: Option<&CefString>, _target_frame_name: Option<&CefString>,
+            _target_disposition: WindowOpenDisposition, user_gesture: i32,
+            _popup_features: Option<&PopupFeatures>, _window_info: Option<&mut WindowInfo>,
+            _client: Option<&mut Option<Client>>, _settings: Option<&mut BrowserSettings>,
+            _extra_info: Option<&mut Option<DictionaryValue>>, _no_javascript_access: Option<&mut i32>,
+        ) -> i32 {
+            if user_gesture != 0
+                && let Some(url) = target_url.and_then(|url| web_url(&url.to_string())) {
+                self.state.post(Event::Open(url.to_string()));
+            }
+            1
+        }
+    }
+}
+
+wrap_load_handler! {
+    struct TabLoad { state: Arc<State> }
+    impl LoadHandler {
+        fn on_loading_state_change(&self, _browser: Option<&mut Browser>, loading: i32, _back: i32, _forward: i32) {
+            self.state.loading.store(loading != 0, Relaxed);
+            self.state.post(Event::Changed);
+        }
+
+        fn on_load_end(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _status: i32) {
+            let Some(frame) = frame.filter(|frame| frame.is_main() != 0) else { return };
+            let url = CefString::from(&frame.url()).to_string();
+            if web_url(&url).is_none() {
+                return;
+            }
+            self.state.ready.store(true, Relaxed);
+            if self.state.enabled.load(Relaxed) {
+                let css: String = FILTERS.with(|engine| {
+                    engine.get_or_init(filter_engine).url_cosmetic_resources(&url)
+                        .hide_selectors.iter()
+                        .map(|selector| format!("{selector} {{ display: none !important; }}\n")).collect()
+                });
+                if !css.is_empty() {
+                    let css = serde_json::Value::String(css);
+                    let url = serde_json::Value::String(url);
+                    let script = CefString::from(format!("if (location.href === {url}) {{ const style = document.createElement('style'); style.textContent = {css}; document.head?.append(style); }}").as_str());
+                    frame.execute_java_script(Some(&script), None, 0);
+                }
+            }
+            self.state.post(Event::Changed);
+        }
+
+        fn on_load_error(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, error: Errorcode, _text: Option<&CefString>, _url: Option<&CefString>) {
+            if error != Errorcode::ABORTED && frame.is_some_and(|frame| frame.is_main() != 0) {
+                self.state.ready.store(true, Relaxed);
+                self.state.post(Event::Changed);
+            }
+        }
+    }
+}
+
+wrap_request_handler! {
+    struct TabRequests { state: Arc<State> }
+    impl RequestHandler {
+        fn on_before_browse(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, request: Option<&mut Request>, _gesture: i32, _redirect: i32) -> i32 {
+            if frame.is_some_and(|frame| frame.is_main() != 0) && let Some(request) = request {
+                let url = CefString::from(&request.url()).to_string();
+                return (url != "about:blank" && web_url(&url).is_none()).into();
+            }
+            0
+        }
+
+        fn resource_request_handler(
+            &self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>,
+            request: Option<&mut Request>, _navigation: i32, _download: i32,
+            initiator: Option<&CefString>, _disable_default: Option<&mut i32>,
+        ) -> Option<ResourceRequestHandler> {
+            if request.is_some_and(|request| request.resource_type() == ResourceType::MAIN_FRAME) {
+                self.state.blocked.store(0, Relaxed);
+                return None;
+            }
+            self.state.enabled.load(Relaxed).then(|| TabResource::new(self.state.clone(), initiator.map(ToString::to_string).unwrap_or_default()))
+        }
+    }
+}
+
+wrap_resource_request_handler! {
+    struct TabResource { state: Arc<State>, initiator: String }
+    impl ResourceRequestHandler {
+        fn on_before_resource_load(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, request: Option<&mut Request>, _callback: Option<&mut Callback>) -> ReturnValue {
+            let Some(request) = request else { return ReturnValue::CONTINUE };
+            if !self.state.enabled.load(Relaxed) {
+                return ReturnValue::CONTINUE;
+            }
+            let url = CefString::from(&request.url()).to_string();
+            let method = CefString::from(&request.method()).to_string();
+            let source = if web_url(&self.initiator).is_some() {
+                self.initiator.clone()
+            } else {
+                frame.map(|frame| CefString::from(&frame.url()).to_string()).unwrap_or_default()
+            };
+            let kind = match request.resource_type() {
+                ResourceType::SUB_FRAME => "subdocument",
+                ResourceType::SCRIPT | ResourceType::WORKER | ResourceType::SHARED_WORKER => "script",
+                ResourceType::STYLESHEET => "stylesheet",
+                ResourceType::IMAGE | ResourceType::FAVICON => "image",
+                ResourceType::FONT_RESOURCE => "font",
+                ResourceType::MEDIA => "media",
+                ResourceType::OBJECT => "object",
+                ResourceType::XHR => "xmlhttprequest",
+                ResourceType::PING => "ping",
+                _ => "other",
+            };
+            let Ok(request) = adblock::request::Request::new(&url, &source, kind, &method) else { return ReturnValue::CONTINUE };
+            let blocked = FILTERS.with(|engine| engine.get_or_init(filter_engine).check_network_request(&request).should_block());
+            if blocked {
+                self.state.blocked.fetch_add(1, Relaxed);
+                self.state.post(Event::Changed);
+                ReturnValue::CANCEL
+            } else {
+                ReturnValue::CONTINUE
+            }
+        }
+    }
+}
+
+wrap_keyboard_handler! {
+    struct TabKeyboard { state: Arc<State> }
+    impl KeyboardHandler {
+        fn on_pre_key_event(&self, _browser: Option<&mut Browser>, event: Option<&KeyEvent>, _os_event: Option<&mut NativeKey>, _is_shortcut: Option<&mut i32>) -> i32 {
+            let Some(event) = event.filter(|event| event.type_ == KeyEventType::RAWKEYDOWN) else { return 0 };
+            let ctrl = event.modifiers & sys::cef_event_flags_t::EVENTFLAG_CONTROL_DOWN.0 as u32 != 0;
+            let alt = event.modifiers & sys::cef_event_flags_t::EVENTFLAG_ALT_DOWN.0 as u32 != 0;
+            let key = event.windows_key_code;
+            if (ctrl && matches!(key, 0x09 | 0x2e | 0x4c | 0x54 | 0x57 | 0x4e | 0x48 | 0x4a | 0x50 | 0x52 | 0xbc))
+                || (alt && matches!(key, 0x25 | 0x27))
+                || matches!(key, 0x74 | 0x7a)
+            {
+                self.state.post(Event::Shortcut { key, modifiers: event.modifiers });
+                return 1;
+            }
+            0
+        }
+    }
+}
+
+wrap_download_handler! {
+    struct TabDownloads;
+    impl DownloadHandler {
+        fn on_before_download(&self, _browser: Option<&mut Browser>, _item: Option<&mut DownloadItem>, _suggested_name: Option<&CefString>, callback: Option<&mut BeforeDownloadCallback>) -> i32 {
+            if let Some(callback) = callback {
+                callback.cont(None, 1);
+                1
+            } else {
+                0
+            }
+        }
+    }
+}

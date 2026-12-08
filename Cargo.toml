@@ -1,6 +1,6 @@
 [package]
 name = "lume-browser"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 
 [workspace]
@@ -12,8 +12,20 @@ resolver = "3"
 name = "Lume"
 path = "src/main.rs"
 
+[lib]
+name = "lume"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = ["embedded-chromium"]
+embedded-chromium = ["dep:cef"]
+legacy-webkit = ["dep:webkit2gtk"]
+legacy-webview2 = ["dep:raw-window-handle", "dep:webview2-com", "dep:windows", "dep:wry"]
+
 [dependencies]
+adblock = "0.13"
 anyhow = "1"
+cef = { version = "=158.1.0", default-features = false, features = ["sandbox"], optional = true }
 kurbo = "0.12"
 scraper = { version = "0.29", default-features = false }
 serde = { version = "1", features = ["derive"] }
@@ -22,10 +34,9 @@ tempfile = "3"
 url = "2"
 
 [target.'cfg(windows)'.dependencies]
-adblock = "0.13"
-raw-window-handle = "0.6"
-webview2-com = "0.39"
-windows = { version = "0.62", features = ["Win32_Foundation"] }
+raw-window-handle = { version = "0.6", optional = true }
+webview2-com = { version = "0.39", optional = true }
+windows = { version = "0.62", features = ["Win32_Foundation"], optional = true }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
@@ -43,11 +54,11 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
-wry = { version = "0.58.2", default-features = false }
+wry = { version = "0.58.2", default-features = false, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
-webkit2gtk = { version = "2.0.2", features = ["v2_40"] }
+webkit2gtk = { version = "2.0.2", features = ["v2_40"], optional = true }
 
 [profile.release]
 lto = "thin"

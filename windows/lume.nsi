@@ -16,7 +16,7 @@ SetCompressor /SOLID lzma
   !define LUME_OUTPUT "..\dist\Lume-Windows-x64-Setup.exe"
 !endif
 !ifndef LUME_VERSION
-  !define LUME_VERSION "0.2.1"
+  !define LUME_VERSION "0.3.0"
 !endif
 
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"
@@ -58,11 +58,27 @@ Section "Lume" Program
   SetOutPath "$INSTDIR"
   SetOverwrite try
   ClearErrors
+!ifdef LUME_CHROMIUM_FILES
+  File /oname=Lume.exe "${LUME_CHROMIUM_FILES}\Lume.exe"
+!else
   File /oname=Lume.exe "${LUME_BINARY}"
+!endif
   IfErrors 0 +3
     MessageBox MB_ICONSTOP "Close Lume before installing an update." /SD IDOK
     Abort
   SetOverwrite on
+!ifdef LUME_CHROMIUM_FILES
+  File "${LUME_CHROMIUM_FILES}\*.dll"
+  File "${LUME_CHROMIUM_FILES}\*.pak"
+  File "${LUME_CHROMIUM_FILES}\*.bin"
+  File "${LUME_CHROMIUM_FILES}\*.dat"
+  File "${LUME_CHROMIUM_FILES}\vk_swiftshader_icd.json"
+  File "${LUME_CHROMIUM_FILES}\CREDITS.html"
+  File "${LUME_CHROMIUM_FILES}\CEF-LICENSE.txt"
+  SetOutPath "$INSTDIR\locales"
+  File "${LUME_CHROMIUM_FILES}\locales\*.pak"
+  SetOutPath "$INSTDIR"
+!endif
   File "..\assets\Inter-OFL.txt"
   File "..\assets\Lucide-LICENSE.txt"
   File "..\THIRD_PARTY_NOTICES.md"
@@ -102,5 +118,24 @@ Section "Uninstall"
   Delete "$INSTDIR\Lucide-LICENSE.txt"
   Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
   Delete "$INSTDIR\Uninstall.exe"
+!ifdef LUME_CHROMIUM_FILES
+  Delete "$INSTDIR\lume.dll"
+  Delete "$INSTDIR\libcef.dll"
+  Delete "$INSTDIR\chrome_elf.dll"
+  Delete "$INSTDIR\d3dcompiler_47.dll"
+  Delete "$INSTDIR\dxcompiler.dll"
+  Delete "$INSTDIR\vk_swiftshader.dll"
+  Delete "$INSTDIR\vulkan-1.dll"
+  Delete "$INSTDIR\vk_swiftshader_icd.json"
+  Delete "$INSTDIR\icudtl.dat"
+  Delete "$INSTDIR\v8_context_snapshot.bin"
+  Delete "$INSTDIR\chrome_100_percent.pak"
+  Delete "$INSTDIR\chrome_200_percent.pak"
+  Delete "$INSTDIR\resources.pak"
+  Delete "$INSTDIR\CREDITS.html"
+  Delete "$INSTDIR\CEF-LICENSE.txt"
+  Delete "$INSTDIR\locales\*.pak"
+  RMDir "$INSTDIR\locales"
+!endif
   RMDir "$INSTDIR"
 SectionEnd

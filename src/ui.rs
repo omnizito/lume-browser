@@ -7,13 +7,15 @@ mod popup;
 mod settings;
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
+#[cfg(not(feature = "embedded-chromium"))]
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+#[cfg(not(feature = "embedded-chromium"))]
 use adblock::Engine;
 use anyhow::{Context, Result, ensure};
 use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -35,19 +37,25 @@ use windows_sys::Win32::{
         WindowsAndMessaging::*,
     },
 };
+#[cfg(not(feature = "embedded-chromium"))]
 use wry::{
     Rect, WebContext,
     dpi::{PhysicalPosition, PhysicalSize},
 };
 
+#[cfg(feature = "embedded-chromium")]
+use crate::chromium_windows::{Page, Rect, navigate};
 use crate::{
     address::{interpret_address, web_url},
-    blocking::filter_engine,
-    browser::{Page, PageMenu, navigate},
     import_data::{self, Collections, Selection, Source, SourceKind, Store},
     preferences::{BrowserLayout, Options, Preferences, Switch},
     search::{SearchEngine, SearchPreference},
     shortcuts::{Shortcut, Shortcuts},
+};
+#[cfg(not(feature = "embedded-chromium"))]
+use crate::{
+    blocking::filter_engine,
+    browser::{Page, PageMenu, navigate},
 };
 use settings::Section as SettingsSection;
 
@@ -56,6 +64,8 @@ const DEFERRED_EVENTS_TIMER: usize = 1;
 const CAPTION_HOVER_TIMER: usize = 2;
 const SEARCH_FOCUS_TIMER: usize = 3;
 const TAB_OPEN_TIMER: usize = 4;
+#[cfg(feature = "embedded-chromium")]
+const CHROMIUM_TIMER: usize = 5;
 const TAB_OPEN_DURATION: Duration = Duration::from_millis(150);
 const SETTINGS_URL: &str = "lume://settings";
 const ADDRESS_EDIT: usize = 1;
@@ -92,6 +102,7 @@ pub enum KeyCommand {
 
 pub enum Event {
     Key(KeyCommand),
+    #[cfg(not(feature = "embedded-chromium"))]
     Refresh(u64),
     Open(String),
     Navigate(String),
@@ -100,15 +111,19 @@ pub enum Event {
     Resize,
     SettingsQuery,
     DataCleared(Result<(), String>),
+    #[cfg(not(feature = "embedded-chromium"))]
     PageMenu(u64, PageMenu),
 }
 
 thread_local! {
-    static EVENTS: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
+    static EVENTS: RefCell<BTreeMap<usize, VecDeque<Event>>> = const { RefCell::new(BTreeMap::new()) };
+    static WINDOWS: RefCell<BTreeMap<usize, Box<RefCell<App>>>> = const { RefCell::new(BTreeMap::new()) };
 }
 
 pub fn post(hwnd: HWND, event: Event) {
-    EVENTS.with_borrow_mut(|queue| {
+    EVENTS.with_borrow_mut(|events| {
+        let queue = events.entry(hwnd as usize).or_default();
+        #[cfg(not(feature = "embedded-chromium"))]
         if let Event::Refresh(id) = event
             && queue
                 .iter()
@@ -126,21 +141,25 @@ pub fn post(hwnd: HWND, event: Event) {
 
 pub fn shortcut(key: u32) -> Option<KeyCommand> {
     let down = |key| unsafe { GetKeyState(i32::from(key)) < 0 };
-    match (down(VK_CONTROL), down(VK_MENU), key as u16) {
+    key_command(key as u16, down(VK_CONTROL), down(VK_MENU), down(VK_SHIFT))
+}
+
+fn key_command(key: u16, control: bool, alt: bool, shift: bool) -> Option<KeyCommand> {
+    match (control, alt, key) {
         (true, false, 0x4C) => Some(KeyCommand::Address),
         (true, false, 0x54) => Some(KeyCommand::New),
-        (true, false, 0x4E) if down(VK_SHIFT) => Some(KeyCommand::PrivateWindow),
+        (true, false, 0x4E) if shift => Some(KeyCommand::PrivateWindow),
         (true, false, 0x4E) => Some(KeyCommand::NewWindow),
         (true, false, 0x4A) => Some(KeyCommand::Downloads),
         (true, false, 0x48) => Some(KeyCommand::History),
         (true, false, 0x50) => Some(KeyCommand::Print),
-        (true, false, VK_DELETE) if down(VK_SHIFT) => Some(KeyCommand::ClearData),
+        (true, false, VK_DELETE) if shift => Some(KeyCommand::ClearData),
         (false, true, 0x46) => Some(KeyCommand::Menu),
         (false, false, VK_F11) => Some(KeyCommand::FullScreen),
         (true, false, 0x57) => Some(KeyCommand::Close),
         (true, false, VK_OEM_COMMA) => Some(KeyCommand::Settings),
         (true, false, 0x52) | (false, false, VK_F5) => Some(KeyCommand::Reload),
-        (true, false, VK_TAB) if down(VK_SHIFT) => Some(KeyCommand::Previous),
+        (true, false, VK_TAB) if shift => Some(KeyCommand::Previous),
         (true, false, VK_TAB) => Some(KeyCommand::Next),
         (false, true, VK_LEFT) => Some(KeyCommand::Back),
         (false, true, VK_RIGHT) => Some(KeyCommand::Forward),
@@ -216,7 +235,9 @@ struct App {
     private: bool,
     fullscreen: bool,
     restore_after_fullscreen: bool,
+    #[cfg(not(feature = "embedded-chromium"))]
     context: WebContext,
+    #[cfg(not(feature = "embedded-chromium"))]
     engine: Option<Rc<Engine>>,
     page_corners: Option<corners::Corners>,
     edit_positions: Cell<[[i32; 4]; 4]>,
@@ -282,7 +303,9 @@ impl App {
             private: std::env::args().skip(1).any(|arg| arg == "--private"),
             fullscreen: false,
             restore_after_fullscreen: false,
+            #[cfg(not(feature = "embedded-chromium"))]
             context: WebContext::new(Some(profile)),
+            #[cfg(not(feature = "embedded-chromium"))]
             engine: None,
             theme,
             active_address: String::new(),
@@ -599,7 +622,7 @@ impl App {
     fn focus_content(&self) {
         let tab = &self.tabs[self.active];
         if let Some(page) = tab.page.as_ref().filter(|page| page.is_visible()) {
-            let _ = page.view.focus();
+            page.focus();
         } else if self.editing_shortcut && tab.is_blank() {
             unsafe { SetFocus(self.shortcut_name) };
         } else if tab.is_blank() {
@@ -649,6 +672,7 @@ impl App {
     fn hide_page(&self, index: usize) {
         if let Some(page) = &self.tabs[index].page {
             page.set_visible(false);
+            #[cfg(not(feature = "embedded-chromium"))]
             if self.preferences.options.enabled(Switch::SaveMemory) {
                 page.trim_if_hidden();
             }
@@ -783,19 +807,12 @@ impl App {
             self.add_tab();
         }
         let bounds = self.layout().web_bounds();
-        let tab = &mut self.tabs[self.active];
-        if tab.page.is_none() {
-            let engine = Rc::clone(self.engine.get_or_insert_with(|| Rc::new(filter_engine())));
-            tab.page = Some(Page::create(
-                self.window,
-                tab.id,
-                bounds,
-                &mut self.context,
-                engine,
-                tab.protection,
-                self.private,
-            )?);
+        if self.tabs[self.active].page.is_none() {
+            let tab = &self.tabs[self.active];
+            let page = self.new_page(tab.id, bounds, tab.protection)?;
+            self.tabs[self.active].page = Some(page);
         }
+        let tab = &mut self.tabs[self.active];
         if let Some(page) = &tab.page {
             navigate(page, url)?;
             tab.url = url.to_owned();
@@ -804,6 +821,70 @@ impl App {
             }
         }
         self.show_active();
+        Ok(())
+    }
+
+    fn new_page(&mut self, id: u64, bounds: Rect, protection: bool) -> Result<Page> {
+        #[cfg(not(feature = "embedded-chromium"))]
+        {
+            let engine = Rc::clone(self.engine.get_or_insert_with(|| Rc::new(filter_engine())));
+            Page::create(
+                self.window,
+                id,
+                bounds,
+                &mut self.context,
+                engine,
+                protection,
+                self.private,
+            )
+        }
+        #[cfg(feature = "embedded-chromium")]
+        {
+            let _ = id;
+            Page::create(self.window, bounds, protection)
+        }
+    }
+
+    #[cfg(feature = "embedded-chromium")]
+    fn poll_chromium(&mut self) -> Result<()> {
+        use crate::chromium::Event;
+        use cef::sys::cef_event_flags_t as Flags;
+        if let Some(url) = crate::chromium::take_relaunch() {
+            unsafe {
+                if IsIconic(self.window) != 0 {
+                    ShowWindow(self.window, SW_RESTORE);
+                }
+                SetForegroundWindow(self.window);
+            }
+            if let Some(url) = url {
+                self.event(self::Event::Open(url))?;
+            }
+        }
+        let active = self.tabs[self.active].id;
+        let events: Vec<_> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| tab.page.as_ref().map(|page| (tab.id, page.poll())))
+            .collect();
+        for (id, items) in events {
+            for item in items {
+                match item {
+                    Event::Changed => self.refresh(id),
+                    Event::Open(url) => self.event(self::Event::Open(url))?,
+                    Event::Shortcut { key, modifiers } if id == active => {
+                        if let Some(command) = key_command(
+                            key as u16,
+                            modifiers & Flags::EVENTFLAG_CONTROL_DOWN.0 as u32 != 0,
+                            modifiers & Flags::EVENTFLAG_ALT_DOWN.0 as u32 != 0,
+                            modifiers & Flags::EVENTFLAG_SHIFT_DOWN.0 as u32 != 0,
+                        ) {
+                            self.key(command)?;
+                        }
+                    }
+                    Event::Shortcut { .. } => {}
+                }
+            }
+        }
         Ok(())
     }
 
@@ -866,8 +947,8 @@ impl App {
         let tab = &mut self.tabs[self.active];
         tab.protection = !tab.protection;
         if let Some(page) = &tab.page {
-            page.state.enabled.set(tab.protection);
-            let _ = unsafe { page.web.Reload() };
+            page.set_protection(tab.protection);
+            page.reload();
         }
         self.repaint();
     }
@@ -906,12 +987,10 @@ impl App {
             }
             KeyCommand::Back | KeyCommand::Forward | KeyCommand::Reload => {
                 if let Some(page) = &tab.page {
-                    unsafe {
-                        let _ = match command {
-                            KeyCommand::Back => page.web.GoBack(),
-                            KeyCommand::Forward => page.web.GoForward(),
-                            _ => page.web.Reload(),
-                        };
+                    match command {
+                        KeyCommand::Back => page.back(),
+                        KeyCommand::Forward => page.forward(),
+                        _ => page.reload(),
                     }
                 }
             }
@@ -1223,14 +1302,19 @@ impl App {
     }
 
     fn show_downloads(&self) -> Result<()> {
+        #[cfg(not(feature = "embedded-chromium"))]
         if let Some(page) = &self.tabs[self.active].page {
-            page.show_downloads()
-        } else {
-            self.open_target("shell:Downloads")
+            return page.show_downloads();
         }
+        self.open_target("shell:Downloads")
     }
 
     fn new_window(&self, private: bool) -> Result<()> {
+        #[cfg(feature = "embedded-chromium")]
+        if !private {
+            create_browser_window()?;
+            return Ok(());
+        }
         let mut command = std::process::Command::new(std::env::current_exe()?);
         if private {
             command.arg("--private");
@@ -1282,16 +1366,7 @@ impl App {
         if let Some(page) = self.tabs.iter().find_map(|tab| tab.page.as_ref()) {
             page.clear_browsing_data(self.window)?;
         } else {
-            let engine = Rc::clone(self.engine.get_or_insert_with(|| Rc::new(filter_engine())));
-            let page = Page::create(
-                self.window,
-                0,
-                self.layout().web_bounds(),
-                &mut self.context,
-                engine,
-                true,
-                self.private,
-            )?;
+            let page = self.new_page(0, self.layout().web_bounds(), true)?;
             page.clear_browsing_data(self.window)?;
             self.data_clear_page = Some(page);
         }
@@ -1445,6 +1520,7 @@ impl App {
     fn event(&mut self, event: Event) -> Result<()> {
         match event {
             Event::Key(command) => self.key(command),
+            #[cfg(not(feature = "embedded-chromium"))]
             Event::Refresh(id) => {
                 self.refresh(id);
                 Ok(())
@@ -1458,6 +1534,7 @@ impl App {
                 self.resize();
                 Ok(())
             }
+            #[cfg(not(feature = "embedded-chromium"))]
             Event::PageMenu(id, mut menu) => {
                 if self.tabs[self.active].id == id {
                     let body = self.layout().content;
@@ -1671,6 +1748,39 @@ pub fn run() -> Result<()> {
             RegisterClassW(&window_class) != 0,
             "Could not register the Lume window"
         );
+        let window = create_browser_window()?;
+        if let Some(url) = std::env::args().nth(1).and_then(|arg| web_url(&arg)) {
+            post(window, Event::Navigate(url.into()));
+        }
+
+        let mut message = MSG::default();
+        loop {
+            match GetMessageW(&mut message, null_mut(), 0, 0) {
+                -1 => return Err(std::io::Error::last_os_error().into()),
+                0 => break,
+                _ => {}
+            }
+            if matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN)
+                && WINDOWS.with_borrow(|windows| windows.contains_key(&(message.hwnd as usize)))
+                && let Some(command) = shortcut(message.wParam as u32)
+            {
+                post(message.hwnd, Event::Key(command));
+                continue;
+            }
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+            WINDOWS.with_borrow_mut(|windows| {
+                windows.retain(|handle, _| IsWindow(*handle as HWND) != 0);
+            });
+        }
+    }
+    Ok(())
+}
+
+fn create_browser_window() -> Result<HWND> {
+    unsafe {
+        let instance = GetModuleHandleW(null());
+        let class = wide("LumeBrowserWindow");
         let window = CreateWindowExW(
             0,
             class.as_ptr(),
@@ -1701,12 +1811,20 @@ pub fn run() -> Result<()> {
             (&DWMWCP_ROUND as *const i32).cast(),
             size_of::<i32>() as u32,
         );
-        let app = Box::new(RefCell::new(App::new(window)?));
+        let app = match App::new(window) {
+            Ok(app) => Box::new(RefCell::new(app)),
+            Err(error) => {
+                DestroyWindow(window);
+                return Err(error);
+            }
+        };
         SetWindowLongPtrW(
             window,
             GWLP_USERDATA,
             (&*app as *const RefCell<App>) as isize,
         );
+        let state = &*app as *const RefCell<App>;
+        WINDOWS.with_borrow_mut(|windows| windows.insert(window as usize, app));
         SetWindowPos(
             window,
             null_mut(),
@@ -1716,34 +1834,14 @@ pub fn run() -> Result<()> {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
-        app.borrow().resize();
-        app.borrow().update_window_title();
+        (*state).borrow().resize();
+        (*state).borrow().update_window_title();
+        #[cfg(feature = "embedded-chromium")]
+        SetTimer(window, CHROMIUM_TIMER, 12, None);
         ShowWindow(window, SW_SHOW);
-        app.borrow().focus_content();
-
-        if let Some(url) = std::env::args().nth(1).and_then(|arg| web_url(&arg)) {
-            post(window, Event::Navigate(url.into()));
-        }
-
-        let mut message = MSG::default();
-        loop {
-            match GetMessageW(&mut message, null_mut(), 0, 0) {
-                -1 => return Err(std::io::Error::last_os_error().into()),
-                0 => break,
-                _ => {}
-            }
-            if message.hwnd == window
-                && matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN)
-                && let Some(command) = shortcut(message.wParam as u32)
-            {
-                post(window, Event::Key(command));
-                continue;
-            }
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
+        (*state).borrow().focus_content();
+        Ok(window)
     }
-    Ok(())
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1802,6 +1900,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 }
             } else if let Ok(mut app) = state.try_borrow_mut() {
                 let result = match message {
+                    #[cfg(feature = "embedded-chromium")]
+                    WM_TIMER if wp == CHROMIUM_TIMER => {
+                        cef::do_message_loop_work();
+                        app.poll_chromium()
+                    }
                     WM_MOUSEMOVE => {
                         app.update_chrome_hover(lp);
                         Ok(())
@@ -1858,11 +1961,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                         app.tabs.clear();
                         app.data_clear_page = None;
+                        EVENTS.with_borrow_mut(|events| events.remove(&(hwnd as usize)));
                         DestroyWindow(hwnd);
                         return 0;
                     }
                     APP_EVENT => {
-                        let queue = EVENTS.with_borrow_mut(std::mem::take);
+                        let queue = EVENTS
+                            .with_borrow_mut(|events| events.remove(&(hwnd as usize)))
+                            .unwrap_or_default();
                         for event in queue {
                             if let Err(error) = app.event(event) {
                                 show_error(&format!("{error:#}"));
@@ -1896,7 +2002,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             }
         }
         if message == WM_DESTROY {
-            PostQuitMessage(0);
+            if WINDOWS.with_borrow(|windows| {
+                windows.contains_key(&(hwnd as usize))
+                    && !windows
+                        .keys()
+                        .any(|handle| *handle != hwnd as usize && IsWindow(*handle as HWND) != 0)
+            }) {
+                PostQuitMessage(0);
+            }
             return 0;
         }
         if message == WM_GETMINMAXINFO {
@@ -1977,13 +2090,19 @@ unsafe extern "system" fn address_proc(
 
 impl paint::Layout {
     fn web_bounds(&self) -> Rect {
+        let width = (self.content.right - self.content.left).max(1);
+        let height = (self.content.bottom - self.content.top).max(1);
+        #[cfg(feature = "embedded-chromium")]
+        return Rect {
+            x: self.content.left,
+            y: self.content.top,
+            width,
+            height,
+        };
+        #[cfg(not(feature = "embedded-chromium"))]
         Rect {
             position: PhysicalPosition::new(self.content.left, self.content.top).into(),
-            size: PhysicalSize::new(
-                (self.content.right - self.content.left).max(1) as u32,
-                (self.content.bottom - self.content.top).max(1) as u32,
-            )
-            .into(),
+            size: PhysicalSize::new(width as u32, height as u32).into(),
         }
     }
 }

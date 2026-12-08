@@ -202,6 +202,32 @@ fn english_environment(context: &WebContext) -> Result<ICoreWebView2Environment>
 }
 
 impl Page {
+    pub fn focus(&self) {
+        let _ = self.view.focus();
+    }
+    pub fn reload(&self) {
+        let _ = unsafe { self.web.Reload() };
+    }
+    pub fn back(&self) {
+        let _ = unsafe { self.web.GoBack() };
+    }
+    pub fn forward(&self) {
+        let _ = unsafe { self.web.GoForward() };
+    }
+    pub fn can_go_back(&self) -> bool {
+        let mut value = windows::core::BOOL(0);
+        let _ = unsafe { self.web.CanGoBack(&mut value) };
+        value.as_bool()
+    }
+    pub fn can_go_forward(&self) -> bool {
+        let mut value = windows::core::BOOL(0);
+        let _ = unsafe { self.web.CanGoForward(&mut value) };
+        value.as_bool()
+    }
+    pub fn set_protection(&self, enabled: bool) {
+        self.state.enabled.set(enabled);
+    }
+
     pub fn create(
         hwnd: HWND,
         id: u64,

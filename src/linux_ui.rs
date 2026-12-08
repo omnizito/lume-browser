@@ -4,13 +4,14 @@ use std::{
     rc::Rc,
 };
 
+#[cfg(feature = "embedded-chromium")]
+use crate::chromium_linux::View as WebView;
 use anyhow::{Context, Result, ensure};
-use gtk::{
-    cairo, gdk, gio,
-    glib::{self, variant::ToVariant},
-    prelude::*,
-};
+#[cfg(not(feature = "embedded-chromium"))]
+use gtk::glib::variant::ToVariant;
+use gtk::{cairo, gdk, gio, glib, prelude::*};
 use kurbo::{BezPath, PathEl, Point};
+#[cfg(not(feature = "embedded-chromium"))]
 use webkit2gtk::{
     CacheModel, CookieManagerExt, CookiePersistentStorage, Download, DownloadExt, LoadEvent,
     NavigationPolicyDecision, NavigationPolicyDecisionExt, PolicyDecisionExt, PolicyDecisionType,
@@ -56,10 +57,25 @@ fn packaged_path(variable: &str, relative: &str) -> Result<PathBuf> {
 pub fn run() -> Result<()> {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
     if arguments.iter().any(|arg| arg == "--version") {
-        println!("Lume {} (Linux, WebKitGTK)", env!("CARGO_PKG_VERSION"));
+        let engine = if cfg!(feature = "embedded-chromium") {
+            "Chromium"
+        } else {
+            "WebKitGTK"
+        };
+        println!("Lume {} (Linux, {engine})", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    #[cfg(feature = "embedded-chromium")]
+    let cef_args = cef::args::Args::new();
+    #[cfg(feature = "embedded-chromium")]
+    if let Some(code) =
+        crate::chromium::Runtime::execute_child(cef_args.as_main_args(), std::ptr::null_mut())
+    {
+        std::process::exit(code);
+    }
+    #[cfg(not(feature = "embedded-chromium"))]
     let extension = packaged_path("LUME_WEB_EXTENSIONS", "../lib/lume/web-extensions")?;
+    #[cfg(not(feature = "embedded-chromium"))]
     ensure!(
         extension.join("liblume_web_extension.so").is_file(),
         "Could not find the blocking extension in {}",
@@ -71,11 +87,30 @@ pub fn run() -> Result<()> {
         .as_ref()
         .map(|directory| directory.path().to_owned())
         .unwrap_or_else(|| data_path("XDG_DATA_HOME"));
+    #[cfg(not(feature = "embedded-chromium"))]
     let cache = data_path("XDG_CACHE_HOME");
+    #[cfg(not(feature = "embedded-chromium"))]
     if !private {
         std::fs::create_dir_all(data.join("profile"))?;
         std::fs::create_dir_all(&cache)?;
     }
+    #[cfg(feature = "embedded-chromium")]
+    let _runtime = {
+        gdk::set_allowed_backends("x11");
+        ensure!(
+            std::env::var_os("DISPLAY").is_some(),
+            "Lume requires an X11 or XWayland display"
+        );
+        let Some(runtime) = crate::chromium::Runtime::start(
+            cef_args.as_main_args(),
+            std::ptr::null_mut(),
+            &data.join("chromium-profile"),
+        )?
+        else {
+            return Ok(());
+        };
+        runtime
+    };
     let startup = arguments.iter().find_map(|arg| web_url(arg));
     let application =
         gtk::Application::new(Some("pt.lume.Browser"), gio::ApplicationFlags::NON_UNIQUE);
@@ -86,13 +121,25 @@ pub fn run() -> Result<()> {
             browser.window.present();
             return;
         }
+        #[cfg(not(feature = "embedded-chromium"))]
         let browser = Browser::new(app, &data, &cache, &extension, private);
+        #[cfg(feature = "embedded-chromium")]
+        let browser = Browser::new(app, &data, private);
         browser.add_tab(false);
         browser.window.show_all();
         if let Some(url) = &startup {
             browser.navigate(url.as_str());
         } else {
             browser.focus_address();
+        }
+        #[cfg(feature = "embedded-chromium")]
+        {
+            let current = Rc::downgrade(&active);
+            browser.window.connect_destroy(move |_| {
+                if let Some(current) = current.upgrade() {
+                    current.borrow_mut().take();
+                }
+            });
         }
         active.replace(Some(browser));
     });
@@ -132,6 +179,7 @@ struct Browser {
     forward: gtk::Button,
     reload: gtk::Button,
     shield: gtk::Button,
+    #[cfg(not(feature = "embedded-chromium"))]
     context: WebContext,
     tabs: RefCell<Vec<Rc<Tab>>>,
     search: RefCell<SearchPreference>,
@@ -139,6 +187,8 @@ struct Browser {
     shortcuts: RefCell<Shortcuts>,
     import_store: Store,
     history: RefCell<Vec<import_data::Entry>>,
+    #[cfg(feature = "embedded-chromium")]
+    data: PathBuf,
     private: bool,
     active_tab: RefCell<Option<Rc<Tab>>>,
 }
@@ -147,30 +197,34 @@ impl Browser {
     fn new(
         app: &gtk::Application,
         data: &Path,
-        cache: &Path,
-        extension: &Path,
+        #[cfg(not(feature = "embedded-chromium"))] cache: &Path,
+        #[cfg(not(feature = "embedded-chromium"))] extension: &Path,
         private: bool,
     ) -> Rc<Self> {
-        let profile = data.join("profile");
-        let manager = if private {
-            WebsiteDataManager::new_ephemeral()
-        } else {
-            WebsiteDataManager::builder()
-                .base_data_directory(profile.to_string_lossy())
-                .base_cache_directory(cache.to_string_lossy())
-                .build()
+        #[cfg(not(feature = "embedded-chromium"))]
+        let context = {
+            let profile = data.join("profile");
+            let manager = if private {
+                WebsiteDataManager::new_ephemeral()
+            } else {
+                WebsiteDataManager::builder()
+                    .base_data_directory(profile.to_string_lossy())
+                    .base_cache_directory(cache.to_string_lossy())
+                    .build()
+            };
+            let context = WebContext::with_website_data_manager(&manager);
+            if !private && let Some(cookies) = context.cookie_manager() {
+                cookies.set_persistent_storage(
+                    &profile.join("cookies.sqlite").to_string_lossy(),
+                    CookiePersistentStorage::Sqlite,
+                );
+            }
+            let extension = extension.to_path_buf();
+            context.connect_initialize_web_extensions(move |context| {
+                context.set_web_extensions_directory(&extension.to_string_lossy())
+            });
+            context
         };
-        let context = WebContext::with_website_data_manager(&manager);
-        if !private && let Some(cookies) = context.cookie_manager() {
-            cookies.set_persistent_storage(
-                &profile.join("cookies.sqlite").to_string_lossy(),
-                CookiePersistentStorage::Sqlite,
-            );
-        }
-        let extension = extension.to_path_buf();
-        context.connect_initialize_web_extensions(move |context| {
-            context.set_web_extensions_directory(&extension.to_string_lossy())
-        });
         let window = gtk::ApplicationWindow::builder()
             .application(app)
             .title("Lume")
@@ -238,6 +292,7 @@ impl Browser {
             forward,
             reload,
             shield,
+            #[cfg(not(feature = "embedded-chromium"))]
             context,
             tabs: RefCell::new(Vec::new()),
             search: RefCell::new(SearchPreference::load(data)),
@@ -245,6 +300,8 @@ impl Browser {
             shortcuts: RefCell::new(Shortcuts::load(data)),
             import_store: Store::new(data),
             history: RefCell::default(),
+            #[cfg(feature = "embedded-chromium")]
+            data: data.to_owned(),
             private,
             active_tab: RefCell::default(),
         });
@@ -298,7 +355,9 @@ impl Browser {
         actions.show_all();
         menu.set_popover(Some(&popover));
         browser.connect_controls(&plus);
+        #[cfg(not(feature = "embedded-chromium"))]
         let this = Rc::downgrade(&browser);
+        #[cfg(not(feature = "embedded-chromium"))]
         browser
             .context
             .connect_download_started(move |_, download| {
@@ -312,6 +371,18 @@ impl Browser {
                     true
                 });
             });
+        #[cfg(feature = "embedded-chromium")]
+        {
+            let this = Rc::downgrade(&browser);
+            glib::timeout_add_local(std::time::Duration::from_millis(12), move || {
+                let Some(browser) = this.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                cef::do_message_loop_work();
+                browser.poll_chromium();
+                glib::ControlFlow::Continue
+            });
+        }
         browser.apply_appearance();
         browser
     }
@@ -569,7 +640,30 @@ impl Browser {
             Some(tab) if !tab.settings => tab,
             _ => self.add_tab(false),
         };
+        #[cfg(not(feature = "embedded-chromium"))]
         let view = tab.view.get_or_init(|| self.create_view(&tab));
+        #[cfg(feature = "embedded-chromium")]
+        let view = if let Some(view) = tab.view.get() {
+            view
+        } else {
+            let widget = gtk::DrawingArea::new();
+            tab.page.pack_start(&widget, true, true, 0);
+            widget.show();
+            let view = match WebView::create(widget.clone(), tab.protection.get()) {
+                Ok(view) => view,
+                Err(error) => {
+                    tab.page.remove(&widget);
+                    self.report(Err(error));
+                    return;
+                }
+            };
+            for child in tab.page.children() {
+                if child != view.widget {
+                    tab.page.remove(&child);
+                }
+            }
+            tab.view.get_or_init(|| view)
+        };
         view.load_uri(uri);
         if tab.ready.get() {
             view.grab_focus();
@@ -578,6 +672,7 @@ impl Browser {
         }
     }
 
+    #[cfg(not(feature = "embedded-chromium"))]
     fn create_view(self: &Rc<Self>, tab: &Rc<Tab>) -> WebView {
         let view = WebView::with_context(&self.context);
         view.set_opacity(0.0);
@@ -683,6 +778,85 @@ impl Browser {
         view
     }
 
+    #[cfg(feature = "embedded-chromium")]
+    fn poll_chromium(self: &Rc<Self>) {
+        use crate::chromium::Event;
+        use cef::sys::cef_event_flags_t as Flags;
+        if let Some(url) = crate::chromium::take_relaunch() {
+            self.window.present();
+            if let Some(url) = url {
+                self.add_tab(false);
+                self.navigate(&url);
+            }
+        }
+        let tabs = self.tabs.borrow().clone();
+        for tab in tabs {
+            let Some(view) = tab.view.get() else { continue };
+            for event in view.page.state.take_events() {
+                match event {
+                    Event::Changed => {
+                        tab.blocked.set(
+                            view.page
+                                .state
+                                .blocked
+                                .load(std::sync::atomic::Ordering::Relaxed),
+                        );
+                        view.show_when_ready();
+                        tab.ready.set(
+                            view.page
+                                .state
+                                .ready
+                                .load(std::sync::atomic::Ordering::Relaxed),
+                        );
+                        if tab.ready.get() && !view.is_loading() {
+                            self.record_visit(view, &tab);
+                        }
+                        self.refresh(&tab);
+                    }
+                    Event::Open(url) => {
+                        self.add_tab(false);
+                        self.navigate(&url);
+                    }
+                    Event::Shortcut { key, modifiers } => {
+                        let control = modifiers & Flags::EVENTFLAG_CONTROL_DOWN.0 as u32 != 0;
+                        let shift = modifiers & Flags::EVENTFLAG_SHIFT_DOWN.0 as u32 != 0;
+                        match (control, key) {
+                            (true, 0x4c) => self.focus_address(),
+                            (true, 0x54) => {
+                                self.add_tab(false);
+                                self.focus_address();
+                            }
+                            (true, 0x57) => self.close_current(),
+                            (true, 0x4e) => self.launch_window(shift),
+                            (true, 0x48) => self.report(self.show_history()),
+                            (true, 0x4a) => self.report(self.open_downloads()),
+                            (true, 0x50) => self.print_page(),
+                            (true, 0x2e) if shift => self.clear_data(),
+                            (true, 0xbc) => self.open_settings(),
+                            (true, 0x09) => {
+                                let count = self.notebook.n_pages();
+                                if let Some(page) =
+                                    self.notebook.current_page().filter(|_| count > 0)
+                                {
+                                    self.notebook.set_current_page(Some(if shift {
+                                        (page + count - 1) % count
+                                    } else {
+                                        (page + 1) % count
+                                    }));
+                                }
+                            }
+                            (true, 0x52) | (false, 0x74) => view.reload(),
+                            (false, 0x7a) => self.toggle_fullscreen(),
+                            (false, 0x25) => view.go_back(),
+                            (false, 0x27) => view.go_forward(),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn refresh(&self, tab: &Rc<Tab>) {
         if let Some(view) = tab.view.get() {
             let title = view
@@ -716,7 +890,7 @@ impl Browser {
         if !self.address.has_focus() || force {
             let uri = if tab.settings {
                 "lume://settings".into()
-            } else if let Some(uri) = view.and_then(WebViewExt::uri) {
+            } else if let Some(uri) = view.and_then(|view| view.uri()) {
                 if !self.address.has_focus() && options.enabled(Switch::MinimalAddress) {
                     web_url(&uri)
                         .and_then(|url| url.host_str().map(str::to_owned))
@@ -734,7 +908,7 @@ impl Browser {
         }
         let progress = view
             .filter(|view| view.is_loading() && options.enabled(Switch::Progress))
-            .map_or(0.0, WebViewExt::estimated_load_progress);
+            .map_or(0.0, |view| view.estimated_load_progress());
         self.address.set_progress_fraction(progress);
         let style = self.address.style_context();
         if progress > 0.0 {
@@ -743,9 +917,9 @@ impl Browser {
             style.remove_class("loading");
         }
         self.back
-            .set_sensitive(view.is_some_and(WebViewExt::can_go_back));
+            .set_sensitive(view.is_some_and(|view| view.can_go_back()));
         self.forward
-            .set_sensitive(view.is_some_and(WebViewExt::can_go_forward));
+            .set_sensitive(view.is_some_and(|view| view.can_go_forward()));
         self.reload.set_sensitive(view.is_some());
         self.shield.set_sensitive(view.is_some());
         self.shield.set_label(&if tab.protection.get() {
@@ -775,7 +949,14 @@ impl Browser {
             && let Some(view) = tab.view.get()
         {
             let enabled = !tab.protection.get();
+            #[cfg(not(feature = "embedded-chromium"))]
             apply_blocking(view, enabled, true, &tab);
+            #[cfg(feature = "embedded-chromium")]
+            {
+                tab.protection.set(enabled);
+                view.set_protection(enabled);
+                self.refresh(&tab);
+            }
         }
     }
 
@@ -902,6 +1083,7 @@ impl Browser {
             ("Use rounded corners around web pages", Switch::RoundedFrame),
             ("Show shortcuts on the new tab page", Switch::Shortcuts),
             ("Use Brave ad blocking in new tabs", Switch::Blocking),
+            #[cfg(not(feature = "embedded-chromium"))]
             (
                 "Reduce memory use by limiting the WebKit page cache",
                 Switch::SaveMemory,
@@ -1029,6 +1211,21 @@ impl Browser {
     }
 
     fn launch_window(&self, private: bool) {
+        #[cfg(feature = "embedded-chromium")]
+        if !private
+            && !self.private
+            && let Some(application) = self.window.application()
+        {
+            let browser = Browser::new(&application, &self.data, false);
+            browser.add_tab(false);
+            browser.window.show_all();
+            browser.focus_address();
+            let owner = RefCell::new(Some(Rc::clone(&browser)));
+            browser.window.connect_destroy(move |_| {
+                owner.borrow_mut().take();
+            });
+            return;
+        }
         let result = (|| {
             let executable = std::env::var_os("APPIMAGE")
                 .map(PathBuf::from)
@@ -1061,6 +1258,7 @@ impl Browser {
         Ok(())
     }
 
+    #[cfg(not(feature = "embedded-chromium"))]
     fn choose_download(&self, download: &Download, suggested: &str) {
         let dialog = gtk::FileChooserDialog::new(
             Some("Save download"),
@@ -1098,7 +1296,10 @@ impl Browser {
         if let Some(tab) = self.current()
             && let Some(view) = tab.view.get()
         {
+            #[cfg(not(feature = "embedded-chromium"))]
             PrintOperation::new(view).run_dialog(Some(&self.window));
+            #[cfg(feature = "embedded-chromium")]
+            view.print();
         }
     }
 
@@ -1137,6 +1338,7 @@ impl Browser {
         if !self.private {
             self.report(self.import_store.clear_history().map(|_| ()));
         }
+        #[cfg(not(feature = "embedded-chromium"))]
         if let Some(manager) = self.context.website_data_manager() {
             manager.clear(
                 WebsiteDataTypes::all(),
@@ -1149,6 +1351,8 @@ impl Browser {
                 },
             );
         }
+        #[cfg(feature = "embedded-chromium")]
+        crate::chromium_linux::clear_browsing_data();
     }
 
     fn record_visit(&self, view: &WebView, tab: &Tab) {
@@ -1193,6 +1397,7 @@ impl Browser {
 
     fn apply_appearance(&self) {
         let options = self.preferences.borrow().options.clone();
+        #[cfg(not(feature = "embedded-chromium"))]
         self.context
             .set_cache_model(if options.enabled(Switch::SaveMemory) {
                 CacheModel::DocumentViewer
@@ -1599,6 +1804,7 @@ fn downloads_directory() -> PathBuf {
         .unwrap_or_else(|| glib::home_dir().join("Downloads"))
 }
 
+#[cfg(not(feature = "embedded-chromium"))]
 fn apply_cosmetic_filter(view: &WebView) {
     let Some(url) = view.uri().filter(|uri| web_url(uri).is_some()) else {
         return;
@@ -1617,6 +1823,7 @@ fn apply_cosmetic_filter(view: &WebView) {
     });
 }
 
+#[cfg(not(feature = "embedded-chromium"))]
 fn reveal_view(view: &WebView, tab: &Tab) {
     if !tab.ready.replace(true) {
         view.set_opacity(1.0);
@@ -1647,6 +1854,7 @@ fn draw_page_outline(dc: &cairo::Context, width: f64, height: f64) {
     let _ = dc.restore();
 }
 
+#[cfg(not(feature = "embedded-chromium"))]
 fn apply_blocking(view: &WebView, enabled: bool, reload: bool, tab: &Rc<Tab>) {
     let message = UserMessage::new("lume:set-blocking", Some(&enabled.to_variant()));
     let weak_view = view.downgrade();

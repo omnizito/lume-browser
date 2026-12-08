@@ -31,6 +31,7 @@ pub enum Switch {
     Progress,
     RoundedFrame,
     Blocking,
+    #[cfg(not(feature = "embedded-chromium"))]
     SaveMemory,
     Shortcuts,
 }
@@ -68,6 +69,7 @@ impl Options {
             Switch::Progress => self.progress,
             Switch::RoundedFrame => self.rounded,
             Switch::Blocking => self.blocking,
+            #[cfg(not(feature = "embedded-chromium"))]
             Switch::SaveMemory => self.memory,
             Switch::Shortcuts => false,
         }
@@ -80,6 +82,7 @@ impl Options {
             Switch::Progress => &mut self.progress,
             Switch::RoundedFrame => &mut self.rounded,
             Switch::Blocking => &mut self.blocking,
+            #[cfg(not(feature = "embedded-chromium"))]
             Switch::SaveMemory => &mut self.memory,
             Switch::Shortcuts => return,
         };

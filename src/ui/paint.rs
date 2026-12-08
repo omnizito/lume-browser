@@ -609,17 +609,11 @@ impl Theme {
             rounded(dc, surface, s(9), tint, tint);
         }
 
-        let mut back = windows::core::BOOL(0);
-        let mut forward = windows::core::BOOL(0);
-        if let Some(page) = &tab.page {
-            unsafe {
-                let _ = page.web.CanGoBack(&mut back);
-                let _ = page.web.CanGoForward(&mut forward);
-            }
-        }
+        let back = tab.page.as_ref().is_some_and(super::Page::can_go_back);
+        let forward = tab.page.as_ref().is_some_and(super::Page::can_go_forward);
         for (area, icon, enabled) in [
-            (layout.back, Glyph::Back, back.as_bool()),
-            (layout.forward, Glyph::Forward, forward.as_bool()),
+            (layout.back, Glyph::Back, back),
+            (layout.forward, Glyph::Forward, forward),
             (layout.reload, Glyph::Reload, true),
         ] {
             let (x, y) = center(area);
