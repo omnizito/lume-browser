@@ -30,7 +30,11 @@ thread_local! {
     static ICON_RENDERER: Option<IconRenderer> = IconRenderer::start();
 }
 
-fn argb(color: u32) -> u32 {
+pub(super) fn renderer_ready() -> bool {
+    ICON_RENDERER.with(Option::is_some)
+}
+
+pub(super) fn argb(color: u32) -> u32 {
     0xff00_0000 | (color & 0xff) << 16 | color & 0xff00 | (color >> 16 & 0xff)
 }
 

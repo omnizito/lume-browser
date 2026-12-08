@@ -12,18 +12,20 @@ use gtk::{
 };
 use kurbo::{BezPath, PathEl, Point};
 use webkit2gtk::{
-    CookieManagerExt, CookiePersistentStorage, LoadEvent, NavigationPolicyDecision,
-    NavigationPolicyDecisionExt, PolicyDecisionExt, PolicyDecisionType, URIRequestExt, UserMessage,
-    UserMessageExt, WebContext, WebContextExt, WebView, WebViewExt, WebsiteDataManager,
+    CacheModel, CookieManagerExt, CookiePersistentStorage, Download, DownloadExt, LoadEvent,
+    NavigationPolicyDecision, NavigationPolicyDecisionExt, PolicyDecisionExt, PolicyDecisionType,
+    PrintOperation, PrintOperationExt, URIRequestExt, UserMessage, UserMessageExt, WebContext,
+    WebContextExt, WebView, WebViewExt, WebsiteDataManager, WebsiteDataManagerExtManual,
+    WebsiteDataTypes,
 };
 
 use crate::{
     address::{interpret_address, web_url},
     icon_paths::Glyph,
     import_data::{self, IMPORT_DETAIL, Item, PICK_PROFILE, Selection, SourceKind, Store},
-    preferences::{Preferences, Switch},
+    preferences::{BrowserLayout, Options, Preferences, Switch},
     search::{SearchEngine, SearchPreference},
-    shortcuts::Shortcuts,
+    shortcuts::{Shortcut, Shortcuts},
 };
 
 fn data_path(name: &str) -> PathBuf {
@@ -63,10 +65,17 @@ pub fn run() -> Result<()> {
         "Could not find the blocking extension in {}",
         extension.display()
     );
-    let data = data_path("XDG_DATA_HOME");
+    let private = arguments.iter().any(|arg| arg == "--private");
+    let temporary = private.then(tempfile::tempdir).transpose()?;
+    let data = temporary
+        .as_ref()
+        .map(|directory| directory.path().to_owned())
+        .unwrap_or_else(|| data_path("XDG_DATA_HOME"));
     let cache = data_path("XDG_CACHE_HOME");
-    std::fs::create_dir_all(data.join("profile"))?;
-    std::fs::create_dir_all(&cache)?;
+    if !private {
+        std::fs::create_dir_all(data.join("profile"))?;
+        std::fs::create_dir_all(&cache)?;
+    }
     let startup = arguments.iter().find_map(|arg| web_url(arg));
     let application =
         gtk::Application::new(Some("pt.lume.Browser"), gio::ApplicationFlags::NON_UNIQUE);
@@ -77,7 +86,7 @@ pub fn run() -> Result<()> {
             browser.window.present();
             return;
         }
-        let browser = Browser::new(app, &data, &cache, &extension);
+        let browser = Browser::new(app, &data, &cache, &extension, private);
         browser.add_tab(false);
         browser.window.show_all();
         if let Some(url) = &startup {
@@ -100,8 +109,13 @@ pub fn show_error(message: &str) {
 
 struct Tab {
     page: gtk::Box,
+    frame: gtk::Overlay,
+    outline: gtk::DrawingArea,
     label: gtk::Label,
     view: OnceCell<WebView>,
+    ready: Cell<bool>,
+    address_draft: RefCell<String>,
+    last_visit: RefCell<String>,
     settings: bool,
     protection: Cell<bool>,
     blocked: Cell<u32>,
@@ -109,6 +123,9 @@ struct Tab {
 
 struct Browser {
     window: gtk::ApplicationWindow,
+    root: gtk::Box,
+    toolbar: gtk::Box,
+    header_actions: gtk::Box,
     notebook: gtk::Notebook,
     address: gtk::Entry,
     back: gtk::Button,
@@ -119,19 +136,32 @@ struct Browser {
     tabs: RefCell<Vec<Rc<Tab>>>,
     search: RefCell<SearchPreference>,
     preferences: RefCell<Preferences>,
-    shortcuts: Shortcuts,
+    shortcuts: RefCell<Shortcuts>,
     import_store: Store,
+    history: RefCell<Vec<import_data::Entry>>,
+    private: bool,
+    active_tab: RefCell<Option<Rc<Tab>>>,
 }
 
 impl Browser {
-    fn new(app: &gtk::Application, data: &Path, cache: &Path, extension: &Path) -> Rc<Self> {
+    fn new(
+        app: &gtk::Application,
+        data: &Path,
+        cache: &Path,
+        extension: &Path,
+        private: bool,
+    ) -> Rc<Self> {
         let profile = data.join("profile");
-        let manager = WebsiteDataManager::builder()
-            .base_data_directory(profile.to_string_lossy())
-            .base_cache_directory(cache.to_string_lossy())
-            .build();
+        let manager = if private {
+            WebsiteDataManager::new_ephemeral()
+        } else {
+            WebsiteDataManager::builder()
+                .base_data_directory(profile.to_string_lossy())
+                .base_cache_directory(cache.to_string_lossy())
+                .build()
+        };
         let context = WebContext::with_website_data_manager(&manager);
-        if let Some(cookies) = context.cookie_manager() {
+        if !private && let Some(cookies) = context.cookie_manager() {
             cookies.set_persistent_storage(
                 &profile.join("cookies.sqlite").to_string_lossy(),
                 CookiePersistentStorage::Sqlite,
@@ -185,18 +215,23 @@ impl Browser {
             toolbar.pack_start(button, false, false, 0);
         }
         toolbar.pack_start(&address, true, true, 0);
-        toolbar.pack_start(&shield, false, false, 0);
-        toolbar.pack_start(&menu, false, false, 0);
+        toolbar.pack_end(&menu, false, false, 0);
+        toolbar.pack_end(&shield, false, false, 0);
         let notebook = gtk::Notebook::new();
         notebook.style_context().add_class("tabs");
         notebook.set_scrollable(true);
         let plus = icon_control(Glyph::Plus, "list-add-symbolic", "New tab");
-        notebook.set_action_widget(&plus, gtk::PackType::End);
+        let header_actions = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+        header_actions.pack_start(&plus, false, false, 0);
+        notebook.set_action_widget(&header_actions, gtk::PackType::End);
         root.pack_start(&toolbar, false, false, 0);
         root.pack_start(&notebook, true, true, 0);
         window.add(&root);
         let browser = Rc::new(Self {
             window,
+            root,
+            toolbar,
+            header_actions,
             notebook,
             address,
             back,
@@ -207,14 +242,30 @@ impl Browser {
             tabs: RefCell::new(Vec::new()),
             search: RefCell::new(SearchPreference::load(data)),
             preferences: RefCell::new(Preferences::load(data)),
-            shortcuts: Shortcuts::load(data),
+            shortcuts: RefCell::new(Shortcuts::load(data)),
             import_store: Store::new(data),
+            history: RefCell::default(),
+            private,
+            active_tab: RefCell::default(),
         });
 
         let popover = gtk::Popover::new(Some(&menu));
         let actions = gtk::Box::new(gtk::Orientation::Vertical, 3);
-        for (text, action) in [("New tab", 0), ("Settings", 1), ("Close tab", 2)] {
+        for (text, action) in [
+            ("New tab", 0),
+            ("New window", 1),
+            ("New private window", 2),
+            ("History", 3),
+            ("Downloads", 4),
+            ("Bookmark this page", 5),
+            ("Clear browsing data…", 6),
+            ("Settings", 7),
+            ("Close tab", 8),
+            ("Print…", 9),
+            ("Full screen", 10),
+        ] {
             let button = gtk::Button::with_label(text);
+            button.set_sensitive(!private || action != 5);
             actions.add(&button);
             let this = Rc::downgrade(&browser);
             let popup = popover.downgrade();
@@ -230,7 +281,15 @@ impl Browser {
                         this.add_tab(false);
                         this.focus_address();
                     }
-                    1 => this.open_settings(),
+                    1 => this.launch_window(false),
+                    2 => this.launch_window(true),
+                    3 => this.report(this.show_history()),
+                    4 => this.report(this.open_downloads()),
+                    5 => this.report(this.bookmark_page()),
+                    6 => this.clear_data(),
+                    7 => this.open_settings(),
+                    9 => this.print_page(),
+                    10 => this.toggle_fullscreen(),
                     _ => this.close_current(),
                 }
             });
@@ -239,6 +298,21 @@ impl Browser {
         actions.show_all();
         menu.set_popover(Some(&popover));
         browser.connect_controls(&plus);
+        let this = Rc::downgrade(&browser);
+        browser
+            .context
+            .connect_download_started(move |_, download| {
+                let this = this.clone();
+                download.connect_decide_destination(move |download, suggested| {
+                    if let Some(this) = this.upgrade() {
+                        this.choose_download(download, suggested);
+                    } else {
+                        download.cancel();
+                    }
+                    true
+                });
+            });
+        browser.apply_appearance();
         browser
     }
 
@@ -247,6 +321,18 @@ impl Browser {
         self.address.connect_activate(move |entry| {
             if let Some(this) = this.upgrade() {
                 this.submit(entry.text().as_str());
+            }
+        });
+        let this = Rc::downgrade(self);
+        self.address.connect_has_focus_notify(move |entry| {
+            if let Some(this) = this.upgrade()
+                && let Some(index) = this.notebook.current_page()
+                && this.current().is_some_and(|tab| tab.view.get().is_some())
+            {
+                this.update(index as usize, true);
+                if entry.has_focus() {
+                    entry.select_region(0, -1);
+                }
             }
         });
         let this = Rc::downgrade(self);
@@ -259,7 +345,23 @@ impl Browser {
         let this = Rc::downgrade(self);
         self.notebook.connect_switch_page(move |_, _, index| {
             if let Some(this) = this.upgrade() {
+                if let Some(previous) = this.active_tab.borrow_mut().take()
+                    && previous.view.get().is_none()
+                    && !previous.settings
+                {
+                    previous
+                        .address_draft
+                        .replace(this.address.text().to_string());
+                }
+                this.active_tab
+                    .replace(this.tabs.borrow().get(index as usize).cloned());
                 this.update(index as usize, true);
+            }
+        });
+        let this = Rc::downgrade(self);
+        self.window.connect_size_allocate(move |_, allocation| {
+            if let Some(this) = this.upgrade() {
+                this.layout_toolbar(allocation.width());
             }
         });
         for (button, action) in [(&self.back, 0), (&self.forward, 1), (&self.reload, 2)] {
@@ -289,6 +391,15 @@ impl Browser {
             };
             use gdk::keys::constants as key;
             let ctrl = event.state().contains(gdk::ModifierType::CONTROL_MASK);
+            let shift = event.state().contains(gdk::ModifierType::SHIFT_MASK);
+            if ctrl && shift && event.keyval() == key::N {
+                this.launch_window(true);
+                return glib::Propagation::Stop;
+            }
+            if ctrl && shift && event.keyval() == key::Delete {
+                this.clear_data();
+                return glib::Propagation::Stop;
+            }
             match (ctrl, event.keyval()) {
                 (true, key::l) => this.focus_address(),
                 (true, key::t) => {
@@ -297,7 +408,26 @@ impl Browser {
                 }
                 (true, key::w) => this.close_current(),
                 (true, key::comma) => this.open_settings(),
+                (true, key::n) => this.launch_window(false),
+                (true, key::h) => this.report(this.show_history()),
+                (true, key::j) => this.report(this.open_downloads()),
+                (true, key::d) => this.report(this.bookmark_page()),
+                (true, key::p) => this.print_page(),
+                (true, key::plus | key::equal) => this.zoom(0.1),
+                (true, key::minus) => this.zoom(-0.1),
+                (true, key::_0) => this.zoom(0.0),
+                (true, key::Tab | key::ISO_Left_Tab) => {
+                    let count = this.notebook.n_pages();
+                    if let Some(page) = this.notebook.current_page().filter(|_| count > 0) {
+                        this.notebook.set_current_page(Some(if shift {
+                            (page + count - 1) % count
+                        } else {
+                            (page + 1) % count
+                        }));
+                    }
+                }
                 (true, key::r) | (false, key::F5) => this.reload.clicked(),
+                (false, key::F11) => this.toggle_fullscreen(),
                 _ => return glib::Propagation::Proceed,
             }
             glib::Propagation::Stop
@@ -315,10 +445,50 @@ impl Browser {
         header.pack_start(&label, true, true, 0);
         header.pack_end(&close, false, false, 0);
         let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let frame = gtk::Overlay::new();
+        frame.add(&page);
+        let margin = if self
+            .preferences
+            .borrow()
+            .options
+            .enabled(Switch::RoundedFrame)
+        {
+            8
+        } else {
+            0
+        };
+        frame.set_margin_start(margin);
+        frame.set_margin_end(margin);
+        frame.set_margin_bottom(margin);
+        let outline = gtk::DrawingArea::new();
+        outline.set_has_window(false);
+        frame.add_overlay(&outline);
+        frame.set_overlay_pass_through(&outline, true);
+        let this = Rc::downgrade(self);
+        outline.connect_draw(move |area, dc| {
+            if this.upgrade().is_some_and(|this| {
+                this.preferences
+                    .borrow()
+                    .options
+                    .enabled(Switch::RoundedFrame)
+            }) {
+                draw_page_outline(
+                    dc,
+                    f64::from(area.allocated_width()),
+                    f64::from(area.allocated_height()),
+                );
+            }
+            glib::Propagation::Proceed
+        });
         let tab = Rc::new(Tab {
             page,
+            frame,
+            outline,
             label,
             view: OnceCell::new(),
+            ready: Cell::new(false),
+            address_draft: RefCell::default(),
+            last_visit: RefCell::default(),
             settings,
             protection: Cell::new(self.preferences.borrow().options.enabled(Switch::Blocking)),
             blocked: Cell::new(0),
@@ -336,10 +506,11 @@ impl Browser {
             self.home_page(&tab);
         }
         self.tabs.borrow_mut().push(Rc::clone(&tab));
-        let index = self.notebook.append_page(&tab.page, Some(&header));
+        let index = self.notebook.append_page(&tab.frame, Some(&header));
         header.show_all();
-        tab.page.show_all();
+        tab.frame.show_all();
         self.notebook.set_current_page(Some(index));
+        self.layout_toolbar(self.window.allocated_width());
         self.update(index as usize, true);
         tab
     }
@@ -365,6 +536,7 @@ impl Browser {
         }
         self.tabs.borrow_mut().remove(index);
         self.notebook.remove_page(Some(index as u32));
+        self.layout_toolbar(self.window.allocated_width());
         if let Some(index) = self.notebook.current_page() {
             self.update(index as usize, true);
         }
@@ -399,11 +571,16 @@ impl Browser {
         };
         let view = tab.view.get_or_init(|| self.create_view(&tab));
         view.load_uri(uri);
-        view.grab_focus();
+        if tab.ready.get() {
+            view.grab_focus();
+        } else {
+            self.window.grab_focus();
+        }
     }
 
     fn create_view(self: &Rc<Self>, tab: &Rc<Tab>) -> WebView {
         let view = WebView::with_context(&self.context);
+        view.set_opacity(0.0);
         let this = Rc::downgrade(self);
         view.connect_decide_policy(move |_, decision, kind| {
             if !matches!(
@@ -450,7 +627,30 @@ impl Browser {
             if event == LoadEvent::Committed && !tab.protection.get() {
                 apply_blocking(view, false, false, &tab);
             }
+            if event == LoadEvent::Committed && !tab.ready.get() {
+                let view = view.downgrade();
+                let tab = Rc::downgrade(&tab);
+                glib::timeout_add_local_once(std::time::Duration::from_millis(100), move || {
+                    if let (Some(view), Some(tab)) = (view.upgrade(), tab.upgrade()) {
+                        reveal_view(&view, &tab);
+                    }
+                });
+            }
+            if event == LoadEvent::Finished {
+                reveal_view(view, &tab);
+                this.record_visit(view, &tab);
+                if tab.protection.get() {
+                    apply_cosmetic_filter(view);
+                }
+            }
             this.refresh(&tab);
+        });
+        let this = Rc::downgrade(self);
+        let weak_tab = Rc::downgrade(tab);
+        view.connect_estimated_load_progress_notify(move |_| {
+            if let (Some(this), Some(tab)) = (this.upgrade(), weak_tab.upgrade()) {
+                this.refresh(&tab);
+            }
         });
         let this = Rc::downgrade(self);
         let weak_tab = Rc::downgrade(tab);
@@ -512,15 +712,35 @@ impl Browser {
             return;
         };
         let view = tab.view.get();
+        let options = &self.preferences.borrow().options;
         if !self.address.has_focus() || force {
             let uri = if tab.settings {
                 "lume://settings".into()
+            } else if let Some(uri) = view.and_then(WebViewExt::uri) {
+                if !self.address.has_focus() && options.enabled(Switch::MinimalAddress) {
+                    web_url(&uri)
+                        .and_then(|url| url.host_str().map(str::to_owned))
+                        .map(Into::into)
+                        .unwrap_or(uri)
+                } else {
+                    uri
+                }
             } else {
-                view.and_then(WebViewExt::uri).unwrap_or_default()
+                tab.address_draft.borrow().as_str().into()
             };
             if self.address.text() != uri {
                 self.address.set_text(uri.as_str());
             }
+        }
+        let progress = view
+            .filter(|view| view.is_loading() && options.enabled(Switch::Progress))
+            .map_or(0.0, WebViewExt::estimated_load_progress);
+        self.address.set_progress_fraction(progress);
+        let style = self.address.style_context();
+        if progress > 0.0 {
+            style.add_class("loading");
+        } else {
+            style.remove_class("loading");
         }
         self.back
             .set_sensitive(view.is_some_and(WebViewExt::can_go_back));
@@ -535,9 +755,17 @@ impl Browser {
         });
         let title = tab.label.text();
         let window_title = if tab.settings || view.is_some() {
-            format!("{title} — Lume")
+            if self.private {
+                format!("{title} — Lume Private browsing")
+            } else {
+                format!("{title} — Lume")
+            }
         } else {
-            "Lume".into()
+            if self.private {
+                "Lume — Private browsing".into()
+            } else {
+                "Lume".into()
+            }
         };
         self.window.set_title(&window_title);
     }
@@ -580,8 +808,9 @@ impl Browser {
             }
         });
         panel.add(&search);
-        if self.shortcuts.visible {
-            for entry in &self.shortcuts.entries {
+        let shortcuts = self.shortcuts.borrow();
+        if shortcuts.visible && !self.private {
+            for entry in &shortcuts.entries {
                 let button = control(&entry.name, entry.url.as_str());
                 let this = Rc::downgrade(self);
                 let url = entry.url.clone();
@@ -590,7 +819,28 @@ impl Browser {
                         this.navigate(url.as_str());
                     }
                 });
+                let context = Rc::downgrade(self);
+                let url = entry.url.clone();
+                button.connect_button_press_event(move |_, event| {
+                    if event.button() == 3
+                        && let Some(this) = context.upgrade()
+                    {
+                        this.report(this.remove_shortcut(url.as_str()));
+                        return glib::Propagation::Stop;
+                    }
+                    glib::Propagation::Proceed
+                });
                 panel.add(&button);
+            }
+            if shortcuts.entries.len() < Shortcuts::LIMIT {
+                let add = gtk::Button::with_label("Add shortcut");
+                let this = Rc::downgrade(self);
+                add.connect_clicked(move |_| {
+                    if let Some(this) = this.upgrade() {
+                        this.report(this.edit_shortcut(None));
+                    }
+                });
+                panel.add(&add);
             }
         }
         tab.page.pack_start(&panel, true, true, 0);
@@ -625,55 +875,123 @@ impl Browser {
             }
         });
         panel.add(&setting("Search engine", &engine));
-        let blocking = gtk::Switch::new();
-        blocking.set_active(self.preferences.borrow().options.enabled(Switch::Blocking));
+        let layouts = gtk::ComboBoxText::new();
+        for layout in BrowserLayout::ALL {
+            layouts.append_text(layout.name());
+        }
+        layouts.set_active(Some(self.preferences.borrow().options.layout as u32));
         let this = Rc::downgrade(self);
-        blocking.connect_state_set(move |_, enabled| {
-            if let Some(this) = this.upgrade() {
-                let mut options = this.preferences.borrow().options.clone();
-                if options.enabled(Switch::Blocking) != enabled {
-                    options.toggle(Switch::Blocking);
-                }
-                if let Err(error) = this.preferences.borrow_mut().save(options) {
-                    show_error(&error.to_string());
-                    return glib::Propagation::Stop;
-                }
-            }
-            glib::Propagation::Proceed
-        });
-        panel.add(&setting("Use Brave ad blocking in new tabs", &blocking));
-        let import = control("Open", IMPORT_DETAIL);
-        let this = Rc::downgrade(self);
-        import.connect_clicked(move |_| {
-            if let Some(this) = this.upgrade() {
-                match this.import_browser_data() {
-                    Ok(Some(message)) => {
-                        let selected = SearchEngine::ALL
-                            .iter()
-                            .position(|option| *option == this.search.borrow().engine);
-                        engine.set_active(selected.map(|index| index as u32));
-                        this.import_message(&message, gtk::MessageType::Info);
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        this.import_message(&format!("{error:#}"), gtk::MessageType::Error)
-                    }
-                }
+        layouts.connect_changed(move |layout| {
+            if let (Some(this), Some(index)) = (this.upgrade(), layout.active())
+                && let Some(layout) = BrowserLayout::ALL.get(index as usize)
+            {
+                let mut next = this.preferences.borrow().options.clone();
+                next.layout = *layout;
+                this.report(this.save_options(next));
             }
         });
-        panel.add(&setting("Import browser data", &import));
-        for (label, bookmarks) in [("Imported bookmarks", true), ("Imported history", false)] {
-            let view = gtk::Button::with_label("Open");
+        let appearance = gtk::Box::new(gtk::Orientation::Vertical, 16);
+        appearance.add(&setting("Layout", &layouts));
+        for (text, option) in [
+            ("Center the address bar", Switch::CenterAddress),
+            (
+                "Show only the domain when the address bar is inactive",
+                Switch::MinimalAddress,
+            ),
+            ("Show loading progress in the address bar", Switch::Progress),
+            ("Use rounded corners around web pages", Switch::RoundedFrame),
+            ("Show shortcuts on the new tab page", Switch::Shortcuts),
+            ("Use Brave ad blocking in new tabs", Switch::Blocking),
+            (
+                "Reduce memory use by limiting the WebKit page cache",
+                Switch::SaveMemory,
+            ),
+        ] {
+            if self.private && matches!(option, Switch::Shortcuts) {
+                continue;
+            }
+            let control = gtk::Switch::new();
+            control.set_active(if matches!(option, Switch::Shortcuts) {
+                self.shortcuts.borrow().visible
+            } else {
+                self.preferences.borrow().options.enabled(option)
+            });
             let this = Rc::downgrade(self);
-            view.connect_clicked(move |_| {
-                if let Some(this) = this.upgrade()
-                    && let Err(error) = this.show_imported(bookmarks)
-                {
-                    this.import_message(&format!("{error:#}"), gtk::MessageType::Error);
+            control.connect_state_set(move |_, enabled| {
+                let Some(this) = this.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
+                let result = if matches!(option, Switch::Shortcuts) {
+                    let entries = this.shortcuts.borrow().entries.clone();
+                    this.save_shortcuts(enabled, entries)
+                } else {
+                    let mut next = this.preferences.borrow().options.clone();
+                    if enabled == next.enabled(option) {
+                        return glib::Propagation::Proceed;
+                    }
+                    next.toggle(option);
+                    this.save_options(next)
+                };
+                match result {
+                    Ok(()) => glib::Propagation::Proceed,
+                    Err(error) => {
+                        this.import_message(&format!("{error:#}"), gtk::MessageType::Error);
+                        glib::Propagation::Stop
+                    }
                 }
             });
-            panel.add(&setting(label, &view));
+            let row = setting(text, &control);
+            if matches!(option, Switch::Blocking) {
+                panel.add(&row);
+            } else {
+                appearance.add(&row);
+            }
         }
+        let reset = gtk::Button::with_label("Reset");
+        let this = Rc::downgrade(self);
+        reset.connect_clicked(move |_| {
+            if let Some(this) = this.upgrade()
+                && this.confirm("Restore the default appearance and search engine?")
+            {
+                this.report(this.reset_settings());
+            }
+        });
+        appearance.add(&setting("Restore default settings", &reset));
+        if !self.private {
+            let import = control("Open", IMPORT_DETAIL);
+            let this = Rc::downgrade(self);
+            import.connect_clicked(move |_| {
+                if let Some(this) = this.upgrade() {
+                    match this.import_browser_data() {
+                        Ok(Some(message)) => {
+                            let selected = SearchEngine::ALL
+                                .iter()
+                                .position(|option| *option == this.search.borrow().engine);
+                            engine.set_active(selected.map(|index| index as u32));
+                            this.import_message(&message, gtk::MessageType::Info);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            this.import_message(&format!("{error:#}"), gtk::MessageType::Error)
+                        }
+                    }
+                }
+            });
+            panel.add(&setting("Import browser data", &import));
+            for (label, bookmarks) in [("Imported bookmarks", true), ("Imported history", false)] {
+                let view = gtk::Button::with_label("Open");
+                let this = Rc::downgrade(self);
+                view.connect_clicked(move |_| {
+                    if let Some(this) = this.upgrade()
+                        && let Err(error) = this.show_imported(bookmarks)
+                    {
+                        this.import_message(&format!("{error:#}"), gtk::MessageType::Error);
+                    }
+                });
+                panel.add(&setting(label, &view));
+            }
+        }
+        panel.add(&appearance);
         scroll.add(&panel);
         tab.page.pack_start(&scroll, true, true, 0);
     }
@@ -688,6 +1006,376 @@ impl Browser {
         );
         dialog.run();
         dialog.close();
+    }
+
+    fn report(&self, result: Result<()>) {
+        if let Err(error) = result {
+            self.import_message(&format!("{error:#}"), gtk::MessageType::Error);
+        }
+    }
+
+    fn confirm(&self, message: &str) -> bool {
+        let dialog = gtk::MessageDialog::new(
+            Some(&self.window),
+            gtk::DialogFlags::MODAL,
+            gtk::MessageType::Question,
+            gtk::ButtonsType::OkCancel,
+            message,
+        );
+        dialog.set_default_response(gtk::ResponseType::Cancel);
+        let accepted = dialog.run() == gtk::ResponseType::Ok;
+        dialog.close();
+        accepted
+    }
+
+    fn launch_window(&self, private: bool) {
+        let result = (|| {
+            let executable = std::env::var_os("APPIMAGE")
+                .map(PathBuf::from)
+                .map_or_else(std::env::current_exe, Ok)?;
+            let mut command = std::process::Command::new(executable);
+            if private || self.private {
+                command.arg("--private");
+            }
+            if std::env::var_os("APPIMAGE").is_some()
+                && std::env::var_os("APPIMAGE_EXTRACT_AND_RUN").is_some()
+            {
+                command.env("APPIMAGE_EXTRACT_AND_RUN", "1");
+            }
+            let mut child = command
+                .spawn()
+                .context("Could not open a new Lume window")?;
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Ok(())
+        })();
+        self.report(result);
+    }
+
+    fn open_downloads(&self) -> Result<()> {
+        let directory = downloads_directory();
+        std::fs::create_dir_all(&directory)?;
+        let uri = gio::File::for_path(directory).uri();
+        gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE)?;
+        Ok(())
+    }
+
+    fn choose_download(&self, download: &Download, suggested: &str) {
+        let dialog = gtk::FileChooserDialog::new(
+            Some("Save download"),
+            Some(&self.window),
+            gtk::FileChooserAction::Save,
+        );
+        dialog.set_modal(true);
+        dialog.set_do_overwrite_confirmation(true);
+        dialog.add_buttons(&[
+            ("Cancel", gtk::ResponseType::Cancel),
+            ("Save", gtk::ResponseType::Accept),
+        ]);
+        let directory = downloads_directory();
+        if std::fs::create_dir_all(&directory).is_ok() {
+            dialog.set_current_folder(directory);
+        }
+        let name = Path::new(suggested)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("download");
+        dialog.set_current_name(name);
+        let path = (dialog.run() == gtk::ResponseType::Accept)
+            .then(|| dialog.filename())
+            .flatten();
+        dialog.close();
+        if let Some(path) = path {
+            download.set_allow_overwrite(true);
+            download.set_destination(&gio::File::for_path(path).uri());
+        } else {
+            download.cancel();
+        }
+    }
+
+    fn print_page(&self) {
+        if let Some(tab) = self.current()
+            && let Some(view) = tab.view.get()
+        {
+            PrintOperation::new(view).run_dialog(Some(&self.window));
+        }
+    }
+
+    fn toggle_fullscreen(&self) {
+        if self
+            .window
+            .window()
+            .is_some_and(|window| window.state().contains(gdk::WindowState::FULLSCREEN))
+        {
+            self.window.unfullscreen();
+        } else {
+            self.window.fullscreen();
+        }
+    }
+
+    fn zoom(&self, step: f64) {
+        if let Some(tab) = self.current()
+            && let Some(view) = tab.view.get()
+        {
+            view.set_zoom_level(if step == 0.0 {
+                1.0
+            } else {
+                (view.zoom_level() + step).clamp(0.25, 5.0)
+            });
+        }
+    }
+
+    fn clear_data(&self) {
+        if !self.confirm("Clear browsing history, cookies, site data, and cache?") {
+            return;
+        }
+        self.history.borrow_mut().clear();
+        for tab in self.tabs.borrow().iter() {
+            tab.last_visit.borrow_mut().clear();
+        }
+        if !self.private {
+            self.report(self.import_store.clear_history().map(|_| ()));
+        }
+        if let Some(manager) = self.context.website_data_manager() {
+            manager.clear(
+                WebsiteDataTypes::all(),
+                glib::TimeSpan::from_seconds(0),
+                gio::Cancellable::NONE,
+                |result| {
+                    if let Err(error) = result {
+                        show_error(&error.to_string());
+                    }
+                },
+            );
+        }
+    }
+
+    fn record_visit(&self, view: &WebView, tab: &Tab) {
+        if self.private {
+            return;
+        }
+        let Some(url) = view.uri().and_then(|uri| web_url(&uri)) else {
+            return;
+        };
+        let url = url.to_string();
+        if *tab.last_visit.borrow() == url {
+            return;
+        }
+        tab.last_visit.replace(url.clone());
+        let name = view
+            .title()
+            .map(|title| title.to_string())
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| url.clone());
+        let mut history = self.history.borrow_mut();
+        if history.len() == 40 {
+            history.remove(0);
+        }
+        history.push(import_data::Entry {
+            name,
+            url,
+            folder: String::new(),
+            last_visit: 0,
+        });
+    }
+
+    fn show_history(self: &Rc<Self>) -> Result<()> {
+        let entries = self.history.borrow().iter().rev().cloned().collect();
+        self.show_entries("Session history", entries, false)
+    }
+
+    fn save_options(&self, next: Options) -> Result<()> {
+        self.preferences.borrow_mut().save(next)?;
+        self.apply_appearance();
+        Ok(())
+    }
+
+    fn apply_appearance(&self) {
+        let options = self.preferences.borrow().options.clone();
+        self.context
+            .set_cache_model(if options.enabled(Switch::SaveMemory) {
+                CacheModel::DocumentViewer
+            } else {
+                CacheModel::WebBrowser
+            });
+        let centered = options.enabled(Switch::CenterAddress);
+        if centered != self.toolbar.center_widget().is_some() {
+            if centered {
+                self.toolbar.remove(&self.address);
+                self.address.set_width_chars(22);
+                self.toolbar.set_center_widget(Some(&self.address));
+            } else {
+                self.toolbar.set_center_widget(gtk::Widget::NONE);
+                self.address.set_width_chars(0);
+                self.toolbar.pack_start(&self.address, true, true, 0);
+                self.toolbar.reorder_child(&self.address, 3);
+            }
+        }
+        for tab in self.tabs.borrow().iter() {
+            let margin = if options.enabled(Switch::RoundedFrame) {
+                8
+            } else {
+                0
+            };
+            tab.frame.set_margin_start(margin);
+            tab.frame.set_margin_end(margin);
+            tab.frame.set_margin_bottom(margin);
+            tab.outline.queue_draw();
+        }
+        self.layout_toolbar(self.window.allocated_width());
+        if let Some(index) = self.notebook.current_page() {
+            self.update(index as usize, false);
+        }
+    }
+
+    fn layout_toolbar(&self, width: i32) {
+        let layout = self.preferences.borrow().options.layout;
+        let compact = width >= 700
+            && (layout == BrowserLayout::Compact
+                || (layout == BrowserLayout::Dynamic && self.tabs.borrow().len() == 1));
+        let position = if layout == BrowserLayout::Vertical {
+            gtk::PositionType::Left
+        } else {
+            gtk::PositionType::Top
+        };
+        if self.notebook.tab_pos() != position {
+            self.notebook.set_tab_pos(position);
+        }
+        let in_header = self
+            .toolbar
+            .parent()
+            .is_some_and(|parent| parent == self.header_actions);
+        if compact != in_header {
+            if compact {
+                self.root.remove(&self.toolbar);
+                self.header_actions.pack_end(&self.toolbar, false, false, 0);
+            } else {
+                self.header_actions.remove(&self.toolbar);
+                self.root.pack_start(&self.toolbar, false, false, 0);
+                self.root.reorder_child(&self.toolbar, 0);
+            }
+        }
+        self.toolbar.set_width_request(if compact {
+            width.saturating_sub((width / 4).clamp(170, 300) + 52)
+        } else {
+            -1
+        });
+    }
+
+    fn reset_settings(self: &Rc<Self>) -> Result<()> {
+        self.search.borrow_mut().set(SearchEngine::default())?;
+        self.save_options(Options::default())?;
+        if let Some(tab) = self.current().filter(|tab| tab.settings) {
+            for child in tab.page.children() {
+                tab.page.remove(&child);
+            }
+            self.settings_page(&tab);
+            tab.page.show_all();
+        }
+        Ok(())
+    }
+
+    fn save_shortcuts(self: &Rc<Self>, visible: bool, entries: Vec<Shortcut>) -> Result<()> {
+        self.shortcuts.borrow_mut().update(visible, entries)?;
+        for tab in self
+            .tabs
+            .borrow()
+            .iter()
+            .filter(|tab| !tab.settings && tab.view.get().is_none())
+        {
+            for child in tab.page.children() {
+                tab.page.remove(&child);
+            }
+            self.home_page(tab);
+            tab.page.show_all();
+        }
+        Ok(())
+    }
+
+    fn bookmark_page(self: &Rc<Self>) -> Result<()> {
+        if self.private {
+            return Ok(());
+        }
+        if let Some(tab) = self.current()
+            && let Some(view) = tab.view.get()
+            && let Some(url) = view.uri().and_then(|uri| web_url(&uri))
+        {
+            let name = view
+                .title()
+                .map(|title| title.to_string())
+                .unwrap_or_else(|| url.to_string());
+            self.edit_shortcut(Some(Shortcut { name, url }))?;
+        }
+        Ok(())
+    }
+
+    fn edit_shortcut(self: &Rc<Self>, initial: Option<Shortcut>) -> Result<()> {
+        let dialog = gtk::Dialog::with_buttons(
+            Some("Add shortcut"),
+            Some(&self.window),
+            gtk::DialogFlags::MODAL,
+            &[
+                ("Cancel", gtk::ResponseType::Cancel),
+                ("Save", gtk::ResponseType::Accept),
+            ],
+        );
+        let name = gtk::Entry::new();
+        let address = gtk::Entry::new();
+        address.set_placeholder_text(Some("https://example.org"));
+        if let Some(initial) = initial {
+            name.set_text(&initial.name);
+            address.set_text(initial.url.as_str());
+        }
+        dialog.content_area().add(&setting("Name", &name));
+        dialog.content_area().add(&setting("Address", &address));
+        dialog.show_all();
+        let accepted = dialog.run() == gtk::ResponseType::Accept;
+        let title = name.text().trim().to_owned();
+        let url = web_url(address.text().trim());
+        dialog.close();
+        if !accepted {
+            return Ok(());
+        }
+        let url = url.context("Enter a valid HTTP or HTTPS address")?;
+        let shortcuts = self.shortcuts.borrow();
+        let visible = shortcuts.visible;
+        let mut entries = shortcuts.entries.clone();
+        drop(shortcuts);
+        let name = if title.is_empty() {
+            url.host_str().unwrap_or("").to_owned()
+        } else {
+            title
+        };
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.url == url) {
+            entry.name = name;
+        } else {
+            ensure!(
+                entries.len() < Shortcuts::LIMIT,
+                "Remove an existing shortcut before adding another"
+            );
+            entries.push(Shortcut { name, url });
+        }
+        self.save_shortcuts(visible, entries)
+    }
+
+    fn remove_shortcut(self: &Rc<Self>, url: &str) -> Result<()> {
+        if !self.confirm("Remove this shortcut?") {
+            return Ok(());
+        }
+        let (visible, entries) = {
+            let shortcuts = self.shortcuts.borrow();
+            (
+                shortcuts.visible,
+                shortcuts
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.url.as_str() != url)
+                    .cloned()
+                    .collect(),
+            )
+        };
+        self.save_shortcuts(visible, entries)
     }
 
     fn import_browser_data(&self) -> Result<Option<String>> {
@@ -824,8 +1512,17 @@ impl Browser {
         } else {
             ("Imported history", saved.history)
         };
+        self.show_entries(title, entries, !bookmarks)
+    }
+
+    fn show_entries(
+        self: &Rc<Self>,
+        title: &str,
+        entries: Vec<import_data::Entry>,
+        clear_imported: bool,
+    ) -> Result<()> {
         if entries.is_empty() {
-            self.import_message("No imported entries.", gtk::MessageType::Info);
+            self.import_message("No entries.", gtk::MessageType::Info);
             return Ok(());
         }
         let dialog = gtk::Dialog::with_buttons(
@@ -834,7 +1531,7 @@ impl Browser {
             gtk::DialogFlags::MODAL,
             &[("Close", gtk::ResponseType::Close)],
         );
-        if !bookmarks {
+        if clear_imported {
             dialog.add_button("Clear history…", gtk::ResponseType::Other(1));
         }
         dialog.set_default_size(710, 440);
@@ -895,6 +1592,59 @@ impl Browser {
         }
         Ok(())
     }
+}
+
+fn downloads_directory() -> PathBuf {
+    glib::user_special_dir(glib::UserDirectory::Downloads)
+        .unwrap_or_else(|| glib::home_dir().join("Downloads"))
+}
+
+fn apply_cosmetic_filter(view: &WebView) {
+    let Some(url) = view.uri().filter(|uri| web_url(uri).is_some()) else {
+        return;
+    };
+    let target = view.downgrade();
+    let message = UserMessage::new("lume:cosmetic", None);
+    view.send_message_to_page(&message, gio::Cancellable::NONE, move |reply| {
+        let Some(view) = target.upgrade() else { return };
+        let Some(css) = reply.ok().and_then(|message| message.parameters())
+            .and_then(|value| value.get::<String>()).filter(|css| !css.is_empty()) else { return };
+        if view.uri().as_ref() != Some(&url) { return; }
+        let css = serde_json::Value::String(css);
+        let url = serde_json::Value::String(url.to_string());
+        let script = format!("if (location.href === {url}) {{ const style = document.createElement('style'); style.textContent = {css}; document.head?.append(style); }}");
+        view.evaluate_javascript(&script, None, None, gio::Cancellable::NONE, |_| {});
+    });
+}
+
+fn reveal_view(view: &WebView, tab: &Tab) {
+    if !tab.ready.replace(true) {
+        view.set_opacity(1.0);
+    }
+}
+
+fn draw_page_outline(dc: &cairo::Context, width: f64, height: f64) {
+    use std::f64::consts::FRAC_PI_2;
+    let radius = 14.0_f64.min(width / 2.0).min(height / 2.0);
+    if radius < 1.0 {
+        return;
+    }
+    let _ = dc.save();
+    dc.rectangle(0.0, 0.0, width, height);
+    dc.new_sub_path();
+    for (x, y, angle) in [
+        (width - radius, radius, -1.0),
+        (width - radius, height - radius, 0.0),
+        (radius, height - radius, 1.0),
+        (radius, radius, 2.0),
+    ] {
+        dc.arc(x, y, radius, angle * FRAC_PI_2, (angle + 1.0) * FRAC_PI_2);
+    }
+    dc.close_path();
+    dc.set_fill_rule(cairo::FillRule::EvenOdd);
+    dc.set_source_rgb(30.0 / 255.0, 32.0 / 255.0, 32.0 / 255.0);
+    let _ = dc.fill();
+    let _ = dc.restore();
 }
 
 fn apply_blocking(view: &WebView, enabled: bool, reload: bool, tab: &Rc<Tab>) {

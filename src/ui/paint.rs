@@ -6,7 +6,7 @@ use super::{
 use crate::preferences::{BrowserLayout, Options, Switch};
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
-    Graphics::Gdi::*,
+    Graphics::{Gdi::*, GdiPlus::*},
     UI::{
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::GetFocus,
@@ -14,9 +14,9 @@ use windows_sys::Win32::{
     },
 };
 
-const FRAME: u32 = rgb(30, 32, 32);
+pub(super) const FRAME: u32 = rgb(30, 32, 32);
 const PANEL: u32 = rgb(37, 39, 39);
-const LINE: u32 = rgb(54, 57, 57);
+pub(super) const LINE: u32 = rgb(54, 57, 57);
 const OMNIBOX: u32 = rgb(51, 53, 53);
 const OMNIBOX_FOCUS: u32 = rgb(58, 60, 60);
 const TEXT: u32 = rgb(238, 239, 239);
@@ -416,17 +416,20 @@ impl Theme {
             let dc = BeginPaint(app.window, &mut ps);
             let layout = app.layout();
             let tab = &app.tabs[app.active];
-            let w = layout.client.right;
-            let h = layout.client.bottom;
-            if w > 0 && h > 0 && tab.page.is_none() {
+            let dirty = ps.rcPaint;
+            let w = dirty.right - dirty.left;
+            let h = dirty.bottom - dirty.top;
+            if w > 0 && h > 0 {
                 let buffer = CreateCompatibleDC(dc);
-                let bitmap = CreateCompatibleBitmap(dc, w, h);
+                let bitmap = CreateCompatibleBitmap(dc, layout.client.right, layout.client.bottom);
                 if buffer.is_null() || bitmap.is_null() {
                     self.draw(dc, app, &layout, tab);
                 } else {
                     let old = SelectObject(buffer, bitmap);
                     self.draw(buffer, app, &layout, tab);
-                    BitBlt(dc, 0, 0, w, h, buffer, 0, 0, SRCCOPY);
+                    BitBlt(
+                        dc, dirty.left, dirty.top, w, h, buffer, dirty.left, dirty.top, SRCCOPY,
+                    );
                     SelectObject(buffer, old);
                 }
                 if !bitmap.is_null() {
@@ -435,8 +438,6 @@ impl Theme {
                 if !buffer.is_null() {
                     DeleteDC(buffer);
                 }
-            } else if w > 0 && h > 0 {
-                self.draw(dc, app, &layout, tab);
             }
             EndPaint(app.window, &ps);
         }
@@ -445,14 +446,10 @@ impl Theme {
     fn draw(&self, dc: HDC, app: &App, layout: &Layout, tab: &Tab) {
         let s = |value| self.s(value);
         fill(dc, layout.client, FRAME);
-        rounded(
+        smooth_frame(
             dc,
             layout.body,
-            if app.preferences.options.enabled(Switch::RoundedFrame) {
-                s(18)
-            } else {
-                0
-            },
+            self.frame_radius(app, layout),
             if tab.settings {
                 settings::BACKGROUND
             } else {
@@ -468,43 +465,27 @@ impl Theme {
             let current = &app.tabs[item.index];
             let hovered = app.hovered_tab == Some(current.id);
             let opacity = app.tab_open_opacity(current.id);
-            let surface = if hovered {
-                let mut shadow = inset(item.area, -s(1));
-                shadow.top += s(1);
-                shadow.bottom += s(2);
+            let surface = if active || hovered {
+                let mut face = item.area;
+                if hovered {
+                    face.bottom -= s(1);
+                }
                 let shade = rgb(19, 20, 20);
-                rounded(dc, shadow, s(17), shade, shade);
+                if hovered {
+                    rounded(dc, item.area, s(18), shade, shade);
+                }
                 let surface = blend(
                     FRAME,
-                    if active { rgb(62, 65, 66) } else { OMNIBOX },
+                    if active && hovered {
+                        rgb(62, 65, 66)
+                    } else {
+                        OMNIBOX
+                    },
                     opacity,
                 );
-                rounded(
-                    dc,
-                    item.area,
-                    s(15),
-                    surface,
-                    blend(FRAME, rgb(71, 74, 74), opacity),
-                );
-                surface
-            } else if active {
-                let surface = blend(FRAME, OMNIBOX, opacity);
-                rounded(dc, item.area, s(15), surface, surface);
+                rounded(dc, face, s(18), surface, surface);
                 surface
             } else {
-                if item.index.abs_diff(app.active) > 1 {
-                    let edge = item.area.right + s(1);
-                    fill(
-                        dc,
-                        rect(
-                            edge,
-                            item.area.top + s(6),
-                            edge + 1,
-                            item.area.bottom - s(6),
-                        ),
-                        DIM,
-                    );
-                }
                 FRAME
             };
             let x = item.area.left + s(14);
@@ -548,6 +529,17 @@ impl Theme {
             if app.editing_shortcut {
                 self.shortcut_dialog(dc, layout);
             }
+        }
+    }
+
+    pub(super) fn frame_radius(&self, app: &App, layout: &Layout) -> i32 {
+        if !layout.fullscreen && app.preferences.options.enabled(Switch::RoundedFrame) {
+            self.s(15)
+                .min((layout.body.right - layout.body.left) / 2)
+                .min((layout.body.bottom - layout.body.top) / 2)
+                .max(0)
+        } else {
+            0
         }
     }
 
@@ -637,14 +629,10 @@ impl Theme {
         let focused = unsafe { GetFocus() } == app.address;
         let field = if focused { OMNIBOX_FOCUS } else { OMNIBOX };
         let focus_opacity = app.search_focus_opacity[0];
-        if focus_opacity != 0 {
-            let ring = blend(FRAME, ACCENT, focus_opacity);
-            rounded(dc, inset(layout.address, -s(1)), s(19), ring, ring);
-        }
         rounded(
             dc,
             layout.address,
-            s(17),
+            s(18),
             field,
             search_focus_outline(field, focus_opacity),
         );
@@ -654,7 +642,7 @@ impl Theme {
                 .as_ref()
                 .is_some_and(|page| page.state.loading.get())
         {
-            let left = layout.address.left + s(7);
+            let left = layout.address.left + s(12);
             fill(
                 dc,
                 rect(
@@ -908,7 +896,11 @@ pub(super) fn fill(dc: HDC, area: RECT, color: u32) {
     }
 }
 
-pub(super) fn rounded(dc: HDC, area: RECT, radius: i32, base: u32, line: u32) {
+pub(super) fn rounded(dc: HDC, area: RECT, diameter: i32, base: u32, line: u32) {
+    smooth_frame(dc, area, diameter / 2, base, line);
+}
+
+fn rounded_gdi(dc: HDC, area: RECT, diameter: i32, base: u32, line: u32) {
     unsafe {
         let brush = CreateSolidBrush(base);
         let pen = CreatePen(PS_SOLID, 1, line);
@@ -920,12 +912,65 @@ pub(super) fn rounded(dc: HDC, area: RECT, radius: i32, base: u32, line: u32) {
             area.top,
             area.right,
             area.bottom,
-            radius,
-            radius,
+            diameter,
+            diameter,
         );
         SelectObject(dc, old_pen);
         SelectObject(dc, old_brush);
         DeleteObject(pen);
         DeleteObject(brush);
+    }
+}
+
+fn smooth_frame(dc: HDC, area: RECT, radius: i32, base: u32, border: u32) {
+    let width = area.right - area.left;
+    let height = area.bottom - area.top;
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    let radius = radius.min(width / 2).min(height / 2);
+    if radius < 2 {
+        fill(dc, area, border);
+        if base != border && width > 2 && height > 2 {
+            fill(dc, inset(area, 1), base);
+        }
+        return;
+    }
+
+    unsafe {
+        let mut graphics = std::ptr::null_mut();
+        if !glyph::renderer_ready() || GdipCreateFromHDC(dc, &mut graphics) != Ok {
+            rounded_gdi(dc, area, radius * 2, base, border);
+            return;
+        }
+        GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+        let layers = [(area, radius, border), (inset(area, 1), radius - 1, base)];
+        for &(area, radius, color) in &layers[..if base == border { 1 } else { 2 }] {
+            let mut path = std::ptr::null_mut();
+            if GdipCreatePath(FillModeWinding, &mut path) != Ok {
+                continue;
+            }
+            let diameter = (radius * 2) as f32;
+            let left = area.left as f32;
+            let right = area.right as f32 - diameter;
+            let top = area.top as f32;
+            let bottom = area.bottom as f32 - diameter;
+            for (x, y, angle) in [
+                (left, top, 180.0),
+                (right, top, 270.0),
+                (right, bottom, 0.0),
+                (left, bottom, 90.0),
+            ] {
+                GdipAddPathArc(path, x, y, diameter, diameter, angle, 90.0);
+            }
+            GdipClosePathFigure(path);
+            let mut brush = std::ptr::null_mut();
+            if GdipCreateSolidFill(glyph::argb(color), &mut brush) == Ok {
+                GdipFillPath(graphics, brush.cast(), path);
+                GdipDeleteBrush(brush.cast());
+            }
+            GdipDeletePath(path);
+        }
+        GdipDeleteGraphics(graphics);
     }
 }

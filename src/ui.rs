@@ -1,11 +1,12 @@
 mod branding;
+mod corners;
 mod glyph;
 mod menus;
 mod paint;
 mod popup;
 mod settings;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
@@ -22,7 +23,10 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{
-        Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
+        Dwm::{
+            DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+            DwmSetWindowAttribute,
+        },
         Gdi::*,
     },
     System::{Com::CoTaskMemFree, LibraryLoader::GetModuleHandleW},
@@ -32,7 +36,7 @@ use windows_sys::Win32::{
     },
 };
 use wry::{
-    Rect, WebContext, WebViewExtWindows,
+    Rect, WebContext,
     dpi::{PhysicalPosition, PhysicalSize},
 };
 
@@ -214,6 +218,8 @@ struct App {
     restore_after_fullscreen: bool,
     context: WebContext,
     engine: Option<Rc<Engine>>,
+    page_corners: Option<corners::Corners>,
+    edit_positions: Cell<[[i32; 4]; 4]>,
     theme: paint::Theme,
     active_address: String,
 }
@@ -263,6 +269,8 @@ impl App {
             settings_nav_scroll: 0,
             settings_query: String::new(),
             history: Vec::new(),
+            page_corners: corners::Corners::new(window),
+            edit_positions: Cell::new([[0; 4]; 4]),
             import_store: Store::new(&directory),
             imported: Collections::default(),
             import_page: 0,
@@ -307,20 +315,35 @@ impl App {
             RECT::default()
         };
         unsafe {
-            for (control, area) in [
-                (self.address, self.theme.address_edit_rect(layout.address)),
-                (self.shortcut_name, layout.dialog_name),
-                (self.shortcut_url, layout.dialog_url),
-                (self.settings_search, search_area),
-            ] {
-                MoveWindow(
-                    control,
+            let positions = [
+                self.theme.address_edit_rect(layout.address),
+                layout.dialog_name,
+                layout.dialog_url,
+                search_area,
+            ]
+            .map(|area| {
+                [
                     area.left,
                     area.top,
                     (area.right - area.left).max(0),
                     (area.bottom - area.top).max(0),
-                    1,
-                );
+                ]
+            });
+            let old_positions = self.edit_positions.replace(positions);
+            for ((control, position), previous) in [
+                self.address,
+                self.shortcut_name,
+                self.shortcut_url,
+                self.settings_search,
+            ]
+            .into_iter()
+            .zip(positions)
+            .zip(old_positions)
+            {
+                if position != previous {
+                    let [x, y, width, height] = position;
+                    MoveWindow(control, x, y, width, height, 1);
+                }
             }
             ShowWindow(
                 self.address,
@@ -347,34 +370,51 @@ impl App {
                 );
             }
         }
-        if let Some(page) = &self.tabs[self.active].page {
-            let _ = page.view.set_bounds(layout.web_bounds());
-            let bounds = layout.content;
-            let diameter =
-                if self.preferences.options.enabled(Switch::RoundedFrame) && !layout.fullscreen {
-                    self.theme.s(16)
-                } else {
-                    0
-                };
-            unsafe {
-                if diameter == 0 {
-                    SetWindowRgn(page.view.hwnd().0, null_mut(), 1);
-                } else {
-                    let region = CreateRoundRectRgn(
-                        0,
-                        0,
-                        (bounds.right - bounds.left).max(1),
-                        (bounds.bottom - bounds.top).max(1),
-                        diameter,
-                        diameter,
-                    );
-                    if !region.is_null() && SetWindowRgn(page.view.hwnd().0, region, 1) == 0 {
-                        DeleteObject(region);
-                    }
+        self.place_active_page(&layout);
+        self.repaint();
+    }
+
+    fn place_active_page(&self, layout: &paint::Layout) {
+        let radius = (self.theme.frame_radius(self, layout) - 1).max(0);
+        let page = self.tabs[self.active].page.as_ref();
+        let ready = page.is_some_and(|page| page.state.ready.get());
+        let mut fallback_radius = radius;
+        if let Some(corners) = &self.page_corners {
+            if radius > 0 && ready {
+                if corners.show(layout.content, radius) {
+                    fallback_radius = 0;
                 }
+            } else {
+                corners.hide();
             }
         }
-        self.repaint();
+        if let Some(page) = page {
+            let bounds = layout.content;
+            page.place(
+                layout.web_bounds(),
+                (
+                    (bounds.right - bounds.left).max(1),
+                    (bounds.bottom - bounds.top).max(1),
+                ),
+                fallback_radius,
+            );
+        }
+    }
+
+    fn reveal_active_page(&self) -> bool {
+        let Some(page) = self.tabs[self.active].page.as_ref() else {
+            return false;
+        };
+        if !page.state.ready.get() || page.is_visible() {
+            return false;
+        }
+        self.place_active_page(&self.layout());
+        page.restore_memory_target();
+        page.set_visible(true);
+        if let Some(corners) = &self.page_corners {
+            corners.raise();
+        }
+        page.is_visible()
     }
 
     fn repaint(&self) {
@@ -558,7 +598,7 @@ impl App {
 
     fn focus_content(&self) {
         let tab = &self.tabs[self.active];
-        if let Some(page) = &tab.page {
+        if let Some(page) = tab.page.as_ref().filter(|page| page.is_visible()) {
             let _ = page.view.focus();
         } else if self.editing_shortcut && tab.is_blank() {
             unsafe { SetFocus(self.shortcut_name) };
@@ -598,16 +638,20 @@ impl App {
         }
     }
 
-    fn hide_active(&mut self) {
+    fn leave_active(&mut self) {
         self.editing_shortcut = false;
         let tab = &mut self.tabs[self.active];
-        if let Some(page) = &tab.page {
+        if tab.is_blank() {
+            tab.address_draft = window_text(self.address);
+        }
+    }
+
+    fn hide_page(&self, index: usize) {
+        if let Some(page) = &self.tabs[index].page {
             page.set_visible(false);
             if self.preferences.options.enabled(Switch::SaveMemory) {
                 page.trim_if_hidden();
             }
-        } else if tab.is_blank() {
-            tab.address_draft = window_text(self.address);
         }
     }
 
@@ -615,18 +659,17 @@ impl App {
         self.update_address(true);
         self.update_window_title();
         self.resize();
-        if let Some(page) = &self.tabs[self.active].page {
-            page.restore_memory_target();
-            page.set_visible(true);
-        }
+        self.reveal_active_page();
         self.focus_content();
     }
 
     fn switch(&mut self, index: usize) {
         if self.active != index {
-            self.hide_active();
+            self.leave_active();
+            let previous = self.active;
             self.active = index;
             self.show_active();
+            self.hide_page(previous);
         }
     }
 
@@ -693,7 +736,8 @@ impl App {
     }
 
     fn open_tab(&mut self, settings: bool) {
-        self.hide_active();
+        self.leave_active();
+        let previous = self.active;
         self.active = self.tabs.len();
         let mut tab = Tab::new(self.next_id);
         tab.protection = self.preferences.options.enabled(Switch::Blocking);
@@ -710,6 +754,7 @@ impl App {
         self.tabs.push(tab);
         self.next_id += 1;
         self.show_active();
+        self.hide_page(previous);
     }
 
     fn close_tab(&mut self, index: usize) {
@@ -719,9 +764,10 @@ impl App {
         }
         if index == self.active {
             self.editing_shortcut = false;
-            self.tabs.remove(index);
+            let previous = self.tabs.remove(index);
             self.active = self.active.min(self.tabs.len() - 1);
             self.show_active();
+            drop(previous);
         } else {
             self.tabs.remove(index);
             if index < self.active {
@@ -791,6 +837,12 @@ impl App {
         }
         self.update_address(false);
         self.update_window_title();
+        if self.tabs[self.active].id == id
+            && self.reveal_active_page()
+            && unsafe { GetFocus() } == self.window
+        {
+            self.focus_content();
+        }
         self.repaint();
     }
 
@@ -1641,6 +1693,12 @@ pub fn run() -> Result<()> {
             window,
             DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
             (&dark as *const i32).cast(),
+            size_of::<i32>() as u32,
+        );
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            (&DWMWCP_ROUND as *const i32).cast(),
             size_of::<i32>() as u32,
         );
         let app = Box::new(RefCell::new(App::new(window)?));

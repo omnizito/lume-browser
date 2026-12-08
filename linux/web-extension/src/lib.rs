@@ -101,6 +101,29 @@ unsafe extern "C" fn page_created(_: Handle, page: Handle, _: Handle) {
 unsafe extern "C" fn receive_message(page: Handle, message: Handle, _: Handle) -> Bool {
     unsafe {
         let name = webkit_user_message_get_name(message);
+        if !name.is_null() && CStr::from_ptr(name) == c"lume:cosmetic" {
+            let css = if gobject::g_object_get_data(page.cast(), DISABLED.as_ptr()).is_null() {
+                let url = string(webkit_web_page_get_uri(page));
+                FILTERS.with(|cell| {
+                    cell.get_or_init(blocking::filter_engine)
+                        .url_cosmetic_resources(url)
+                        .hide_selectors
+                        .iter()
+                        .map(|selector| format!("{selector} {{ display: none !important; }}\n"))
+                        .collect::<String>()
+                })
+            } else {
+                String::new()
+            };
+            if let Ok(css) = std::ffi::CString::new(css) {
+                let value = glib::g_variant_new_string(css.as_ptr());
+                webkit_user_message_send_reply(
+                    message,
+                    webkit_user_message_new(c"lume:cosmetic-css".as_ptr(), value),
+                );
+            }
+            return 1;
+        }
         let parameters = webkit_user_message_get_parameters(message);
         if name.is_null()
             || CStr::from_ptr(name) != c"lume:set-blocking"

@@ -2,6 +2,7 @@ use std::{env, fs, path::PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/lume.ico");
+    println!("cargo:rerun-if-changed=windows/lume.manifest");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -20,6 +21,13 @@ fn main() {
         group.extend_from_slice(&id.to_le_bytes());
     }
     write_resource(&mut resources, 14, 1, 0x1030, &group);
+    write_resource(
+        &mut resources,
+        24,
+        1,
+        0x1030,
+        include_bytes!("windows/lume.manifest"),
+    );
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("lume.res");
     fs::write(&output, resources).expect("write Windows icon resources");
     println!("cargo:rustc-link-arg-bin=Lume={}", output.display());

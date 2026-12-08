@@ -12,6 +12,7 @@ use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::core::{HRESULT, HSTRING, Interface, PCWSTR, PWSTR, w};
 use windows_sys::Win32::{
     Foundation::HWND,
+    Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn},
     System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
 };
 use wry::{WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
@@ -38,6 +39,7 @@ pub struct PageState {
     pub blocked: Cell<u32>,
     pub enabled: Cell<bool>,
     pub loading: Cell<bool>,
+    pub ready: Cell<bool>,
     pending_url: RefCell<String>,
 }
 
@@ -45,6 +47,9 @@ pub struct Page {
     pub view: WebView,
     pub web: ICoreWebView2,
     pub state: Rc<PageState>,
+    bounds: Cell<wry::Rect>,
+    clip: Cell<Option<(wry::Rect, i32)>>,
+    visible: Cell<bool>,
 }
 
 pub enum ContextEntry {
@@ -237,7 +242,14 @@ impl Page {
             settings.SetIsStatusBarEnabled(false)?;
         }
         register_events(hwnd, id, &controller, &web, &state, engine)?;
-        Ok(Self { view, web, state })
+        Ok(Self {
+            view,
+            web,
+            state,
+            bounds: Cell::new(bounds),
+            clip: Cell::new(None),
+            visible: Cell::new(false),
+        })
     }
 
     pub fn source(&self) -> String {
@@ -301,8 +313,42 @@ impl Page {
         read_string(|value| unsafe { self.web.DocumentTitle(value) }).unwrap_or_default()
     }
 
+    pub fn place(&self, bounds: wry::Rect, size: (i32, i32), radius: i32) {
+        if self.bounds.get() != bounds && self.view.set_bounds(bounds).is_ok() {
+            self.bounds.set(bounds);
+        }
+        let clip = (bounds, radius);
+        if self.clip.get() == Some(clip) || (radius == 0 && self.clip.get().is_none()) {
+            return;
+        }
+        unsafe {
+            let region = if radius == 0 {
+                std::ptr::null_mut()
+            } else {
+                CreateRoundRectRgn(0, 0, size.0 + 1, size.1 + 1, radius * 2, radius * 2)
+            };
+            if radius != 0 && region.is_null() {
+                return;
+            }
+            if SetWindowRgn(self.view.hwnd().0, region, 1) != 0 {
+                self.clip.set((radius != 0).then_some(clip));
+            } else if !region.is_null() {
+                DeleteObject(region);
+            }
+        }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible.get()
+    }
+
     pub fn set_visible(&self, visible: bool) {
-        let _ = self.view.set_visible(visible);
+        if visible == self.visible.get() {
+            return;
+        }
+        if self.view.set_visible(visible).is_ok() {
+            self.visible.set(visible);
+        }
     }
 
     pub fn trim_if_hidden(&self) {
@@ -422,6 +468,9 @@ fn register_events(
         let completed_state = Rc::clone(state);
         web.add_NavigationCompleted(
             &NavigationCompletedEventHandler::create(Box::new(move |_, _| {
+                if web_url(&completed_state.pending_url.borrow()).is_some() {
+                    completed_state.ready.set(true);
+                }
                 completed_state.loading.set(false);
                 completed_state.pending_url.borrow_mut().clear();
                 post(hwnd, Event::Refresh(id));
@@ -433,6 +482,11 @@ fn register_events(
         let cosmetic_state = Rc::clone(state);
         web.cast::<ICoreWebView2_2>()?.add_DOMContentLoaded(
             &DOMContentLoadedEventHandler::create(Box::new(move |web, _| {
+                if web_url(&cosmetic_state.pending_url.borrow()).is_some()
+                    && !cosmetic_state.ready.replace(true)
+                {
+                    post(hwnd, Event::Refresh(id));
+                }
                 if let Some(web) = web
                     && cosmetic_state.enabled.get()
                 {

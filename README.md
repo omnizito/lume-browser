@@ -43,7 +43,7 @@ On systems without FUSE, run `./Lume-x86_64.AppImage --appimage-extract-and-run`
 - **Navigate with clear controls.** Lume uses Lucide vector icons, subtle tab and focus animations, toolbar hover shadows, and clickable tabs that reach the top edge of the Windows window.
 - **Use keyboard shortcuts.** `Ctrl+L` selects the address bar, `Ctrl+T` opens a tab, `Ctrl+W` closes the current tab, and `Ctrl+,` opens Settings.
 
-The Windows app uses WebView2 and adds private windows, a memory saver, more layout options, and site-specific cosmetic filtering. The Linux app uses GTK 3 and WebKitGTK and filters network requests. Lume's interface defaults to English on both platforms.
+Both platforms offer private windows, layout and address bar preferences, session history, editable shortcuts, and site-specific cosmetic filtering. Windows uses WebView2 and can reduce memory in hidden tabs. Linux uses WebKitGTK and offers a smaller page cache through its memory setting. Lume's interface defaults to English on both platforms.
 
 ## Build from source
 
