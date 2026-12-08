@@ -6,10 +6,11 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use gtk::{
-    gdk, gio,
+    cairo, gdk, gio,
     glib::{self, variant::ToVariant},
     prelude::*,
 };
+use kurbo::{BezPath, PathEl, Point};
 use webkit2gtk::{
     CookieManagerExt, CookiePersistentStorage, LoadEvent, NavigationPolicyDecision,
     NavigationPolicyDecisionExt, PolicyDecisionExt, PolicyDecisionType, URIRequestExt, UserMessage,
@@ -18,6 +19,7 @@ use webkit2gtk::{
 
 use crate::{
     address::{interpret_address, web_url},
+    icon_paths::Glyph,
     preferences::{Preferences, Switch},
     search::{SearchEngine, SearchPreference},
     shortcuts::Shortcuts,
@@ -164,16 +166,17 @@ impl Browser {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 5);
         toolbar.style_context().add_class("toolbar");
-        let back = control("←", "Back");
-        let forward = control("→", "Forward");
-        let reload = control("↻", "Reload");
+        let back = icon_control(Glyph::Back, "go-previous-symbolic", "Back");
+        let forward = icon_control(Glyph::Forward, "go-next-symbolic", "Forward");
+        let reload = icon_control(Glyph::Reload, "view-refresh-symbolic", "Reload");
         let address = gtk::Entry::new();
         address.style_context().add_class("address");
         address.set_placeholder_text(Some("Search or enter an address"));
         let shield = control("Protection", "Toggle ad blocking for this tab");
         shield.style_context().add_class("shield");
         let menu = gtk::MenuButton::builder()
-            .label("⋮")
+            .image(&icon_image(Glyph::Menu, "open-menu-symbolic"))
+            .always_show_image(true)
             .tooltip_text("Lume menu")
             .build();
         for button in [&back, &forward, &reload] {
@@ -185,7 +188,7 @@ impl Browser {
         let notebook = gtk::Notebook::new();
         notebook.style_context().add_class("tabs");
         notebook.set_scrollable(true);
-        let plus = control("+", "New tab");
+        let plus = icon_control(Glyph::Plus, "list-add-symbolic", "New tab");
         notebook.set_action_widget(&plus, gtk::PackType::End);
         root.pack_start(&toolbar, false, false, 0);
         root.pack_start(&notebook, true, true, 0);
@@ -302,9 +305,10 @@ impl Browser {
         let label = gtk::Label::new(Some(if settings { "Settings" } else { "New tab" }));
         label.set_max_width_chars(23);
         label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        let close = control("×", "Close tab");
+        let close = icon_control(Glyph::Close, "window-close-symbolic", "Close tab");
         close.style_context().add_class("tab-close");
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        header.style_context().add_class("tab-enter");
         header.pack_start(&label, true, true, 0);
         header.pack_end(&close, false, false, 0);
         let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -661,6 +665,86 @@ fn control(label: &str, hint: &str) -> gtk::Button {
         .label(label)
         .tooltip_text(hint)
         .build()
+}
+
+fn icon_control(icon: Glyph, fallback: &str, hint: &str) -> gtk::Button {
+    gtk::Button::builder()
+        .image(&icon_image(icon, fallback))
+        .always_show_image(true)
+        .tooltip_text(hint)
+        .build()
+}
+
+fn icon_image(icon: Glyph, fallback: &str) -> gtk::Image {
+    let image = gtk::Image::from_icon_name(Some(fallback), gtk::IconSize::Button);
+    let size = match icon {
+        Glyph::Back | Glyph::Forward | Glyph::Reload | Glyph::Menu => 16,
+        _ => 18,
+    };
+    image.set_pixel_size(size);
+    let paths: Vec<_> = icon
+        .paths()
+        .iter()
+        .filter_map(|path| BezPath::from_svg(path).ok())
+        .collect();
+    let update = move |image: &gtk::Image| {
+        if let Ok(surface) = icon_surface(&paths, size, image.scale_factor().max(1)) {
+            image.set_from_surface(Some(&surface));
+        }
+    };
+    update(&image);
+    image.connect_scale_factor_notify(update);
+    image
+}
+
+fn icon_surface(
+    paths: &[BezPath],
+    size: i32,
+    scale: i32,
+) -> Result<cairo::ImageSurface, cairo::Error> {
+    let pixels = size * scale;
+    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, pixels, pixels)?;
+    surface.set_device_scale(f64::from(scale), f64::from(scale));
+    let context = cairo::Context::new(&surface)?;
+    let units = f64::from(size) / 24.0;
+    context.scale(units, units);
+    context.set_source_rgb(0.91, 0.92, 0.92);
+    context.set_line_width(1.9);
+    context.set_line_cap(cairo::LineCap::Round);
+    context.set_line_join(cairo::LineJoin::Round);
+    for path in paths {
+        let mut previous = Point::ZERO;
+        let mut first = Point::ZERO;
+        for &element in path.elements() {
+            previous = match element {
+                PathEl::MoveTo(to) => {
+                    context.move_to(to.x, to.y);
+                    first = to;
+                    to
+                }
+                PathEl::LineTo(to) => {
+                    context.line_to(to.x, to.y);
+                    to
+                }
+                PathEl::QuadTo(control, to) => {
+                    let a = previous.lerp(control, 2.0 / 3.0);
+                    let b = to.lerp(control, 2.0 / 3.0);
+                    context.curve_to(a.x, a.y, b.x, b.y, to.x, to.y);
+                    to
+                }
+                PathEl::CurveTo(a, b, to) => {
+                    context.curve_to(a.x, a.y, b.x, b.y, to.x, to.y);
+                    to
+                }
+                PathEl::ClosePath => {
+                    context.close_path();
+                    first
+                }
+            };
+        }
+    }
+    context.stroke()?;
+    Ok(surface)
 }
 
 fn setting(title: &str, control: &impl IsA<gtk::Widget>) -> gtk::Box {

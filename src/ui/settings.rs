@@ -485,12 +485,7 @@ impl View {
                 body.top + s(51),
             ),
             search,
-            edit: rect(
-                search.left + s(40),
-                search.top + s(9),
-                search.right - s(12),
-                search.bottom - s(6),
-            ),
+            edit: app.theme.settings_search_rect(search),
             main,
             nav_clip,
             nav,
@@ -596,8 +591,21 @@ impl View {
 
     pub fn draw(&self, dc: HDC, app: &App) {
         let theme = &app.theme;
-        theme.text(dc, "Settings", self.title, TEXT, theme.heading, DT_LEFT);
-        rounded(dc, self.search, self.s(14), SEARCH_FIELD, SEARCH_FIELD);
+        theme.text(
+            dc,
+            "Settings",
+            self.title,
+            TEXT,
+            theme.settings_title,
+            DT_LEFT,
+        );
+        rounded(
+            dc,
+            self.search,
+            self.s(14),
+            SEARCH_FIELD,
+            super::paint::search_focus_outline(SEARCH_FIELD, app.search_focus_opacity[1]),
+        );
         glyph::draw(
             dc,
             Glyph::Find,
@@ -645,7 +653,7 @@ impl View {
                     section.info().2,
                     area.left + self.s(27),
                     y,
-                    self.s(16),
+                    self.s(17),
                     tint,
                 );
                 theme.text(
@@ -658,7 +666,7 @@ impl View {
                         area.bottom,
                     ),
                     tint,
-                    theme.bold,
+                    theme.tab,
                     DT_LEFT,
                 );
             }
@@ -709,7 +717,7 @@ impl View {
     fn draw_group(&self, dc: HDC, app: &App, group: &Group, heading: RECT, card: RECT) {
         let s = |n| self.s(n);
         let theme = &app.theme;
-        theme.text(dc, group.0, heading, TEXT, theme.normal, DT_LEFT);
+        theme.text(dc, group.0, heading, TEXT, theme.tab, DT_LEFT);
         rounded(dc, card, s(17), CARD, 0x00161616);
         let mut top = card.top;
         for (index, row) in group.1.iter().enumerate() {
@@ -749,7 +757,7 @@ impl View {
                     &row.label,
                     rect(left, area.top, right, area.bottom),
                     TEXT,
-                    theme.normal,
+                    theme.tab,
                     DT_LEFT,
                 );
             } else {
@@ -758,7 +766,7 @@ impl View {
                     &row.label,
                     rect(left, area.top + s(11), right, area.top + s(34)),
                     TEXT,
-                    theme.normal,
+                    theme.tab,
                     DT_LEFT,
                 );
                 theme.text(
@@ -766,7 +774,7 @@ impl View {
                     &row.detail,
                     rect(left, area.top + s(33), right, area.top + s(53)),
                     SUBTEXT,
-                    theme.normal,
+                    theme.tab,
                     DT_LEFT,
                 );
             }
@@ -819,7 +827,7 @@ impl View {
                         app.search.engine.name(),
                         rect(left + s(27), y - s(18), right, y + s(18)),
                         TEXT,
-                        theme.normal,
+                        theme.tab,
                         DT_LEFT,
                     );
                     self.button(dc, theme, "Change", area, y);
@@ -838,7 +846,7 @@ impl View {
             y + s(18),
         );
         rounded(dc, button, s(14), CARD, 0x00787471);
-        theme.text(dc, label, button, ACCENT, theme.bold, DT_CENTER);
+        theme.text(dc, label, button, ACCENT, theme.tab, DT_CENTER);
     }
 
     fn draw_layouts(&self, dc: HDC, app: &App, area: RECT) {
@@ -896,7 +904,7 @@ impl View {
                 mode.name(),
                 rect(tile.left, tile.top + s(96), tile.right, tile.top + s(123)),
                 TEXT,
-                app.theme.normal,
+                app.theme.tab,
                 DT_CENTER,
             );
             let center = (tile.left + tile.right) / 2;

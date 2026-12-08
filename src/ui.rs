@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use adblock::Engine;
 use anyhow::{Context, Result, ensure};
@@ -33,7 +34,7 @@ use crate::{
     address::{interpret_address, web_url},
     blocking::filter_engine,
     browser::{Page, PageMenu, navigate},
-    preferences::{Options, Preferences, Switch},
+    preferences::{BrowserLayout, Options, Preferences, Switch},
     search::{SearchEngine, SearchPreference},
     shortcuts::{Shortcut, Shortcuts},
 };
@@ -42,6 +43,9 @@ use settings::Section as SettingsSection;
 const APP_EVENT: u32 = WM_APP + 1;
 const DEFERRED_EVENTS_TIMER: usize = 1;
 const CAPTION_HOVER_TIMER: usize = 2;
+const SEARCH_FOCUS_TIMER: usize = 3;
+const TAB_OPEN_TIMER: usize = 4;
+const TAB_OPEN_DURATION: Duration = Duration::from_millis(150);
 const SETTINGS_URL: &str = "lume://settings";
 const ADDRESS_EDIT: usize = 1;
 const SHORTCUT_NAME_EDIT: usize = 2;
@@ -81,6 +85,7 @@ pub enum Event {
     Open(String),
     Navigate(String),
     AddressFocus(bool),
+    SettingsFocus,
     Resize,
     SettingsQuery,
     DataCleared(Result<(), String>),
@@ -167,7 +172,10 @@ impl Tab {
 
 struct App {
     caption_hover: Option<usize>,
+    hovered_tab: Option<u64>,
+    opening_tab: Option<(u64, Instant)>,
     caption_opacity: [u8; 3],
+    search_focus_opacity: [u8; 2],
     tabs: Vec<Tab>,
     active: usize,
     next_id: u64,
@@ -207,7 +215,7 @@ impl App {
         let address = create_edit(
             window,
             ADDRESS_EDIT,
-            theme.normal,
+            theme.search,
             "Search or enter an address",
         )?;
         let shortcut_name = create_edit(window, SHORTCUT_NAME_EDIT, theme.normal, "Name")?;
@@ -219,7 +227,10 @@ impl App {
         tab.protection = preferences.options.enabled(Switch::Blocking);
         Ok(Self {
             caption_hover: None,
+            hovered_tab: None,
+            opening_tab: None,
             caption_opacity: [0; 3],
+            search_focus_opacity: [0; 2],
             tabs: vec![tab],
             active: 0,
             next_id: 2,
@@ -276,7 +287,7 @@ impl App {
         };
         unsafe {
             for (control, area) in [
-                (self.address, layout.address_edit),
+                (self.address, self.theme.address_edit_rect(layout.address)),
                 (self.shortcut_name, layout.dialog_name),
                 (self.shortcut_url, layout.dialog_url),
                 (self.settings_search, search_area),
@@ -349,33 +360,51 @@ impl App {
         unsafe { InvalidateRect(self.window, null(), 0) };
     }
 
-    fn caption_mouse_move(&mut self, packed: LPARAM) {
+    fn update_chrome_hover(&mut self, packed: LPARAM) {
         let x = packed as i16 as i32;
         let y = (packed >> 16) as i16 as i32;
-        let hovered = if y >= 0 && y < self.theme.s(33) {
-            let layout = self.layout();
-            if layout.fullscreen {
-                None
-            } else {
-                layout
-                    .caption
-                    .iter()
-                    .position(|area| paint::inside(*area, x, y))
-            }
+        if y >= self.theme.s(66)
+            && (self.preferences.options.layout != BrowserLayout::Vertical
+                || x >= self.theme.s(184))
+        {
+            self.set_caption_hover(None);
+            self.set_tab_hover(None);
+            return;
+        }
+        let layout = self.layout();
+        let hovered = if !layout.fullscreen && y >= 0 && y < self.theme.s(33) {
+            layout
+                .caption
+                .iter()
+                .position(|area| paint::inside(*area, x, y))
         } else {
             None
         };
-        if hovered != self.caption_hover {
-            if hovered.is_some() && self.caption_hover.is_none() {
-                let mut tracking = TRACKMOUSEEVENT {
-                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: self.window,
-                    dwHoverTime: 0,
-                };
-                unsafe { TrackMouseEvent(&mut tracking) };
-            }
-            self.set_caption_hover(hovered);
+        let tab = if layout.fullscreen {
+            None
+        } else {
+            layout.tab_at(x, y).map(|tab| self.tabs[tab.index].id)
+        };
+        if (hovered.is_some() || tab.is_some())
+            && self.caption_hover.is_none()
+            && self.hovered_tab.is_none()
+        {
+            let mut tracking = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.window,
+                dwHoverTime: 0,
+            };
+            unsafe { TrackMouseEvent(&mut tracking) };
+        }
+        self.set_caption_hover(hovered);
+        self.set_tab_hover(tab);
+    }
+
+    fn set_tab_hover(&mut self, tab: Option<u64>) {
+        if self.hovered_tab != tab {
+            self.hovered_tab = tab;
+            self.repaint();
         }
     }
 
@@ -411,6 +440,73 @@ impl App {
         }
         if !animating {
             unsafe { KillTimer(self.window, CAPTION_HOVER_TIMER) };
+        }
+    }
+
+    fn client_animations_enabled() -> bool {
+        let mut enabled = 0i32;
+        unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                (&mut enabled as *mut i32).cast(),
+                0,
+            ) != 0
+                && enabled != 0
+        }
+    }
+
+    fn start_search_focus_transition(&mut self) {
+        if !Self::client_animations_enabled()
+            || unsafe { SetTimer(self.window, SEARCH_FOCUS_TIMER, 15, None) } == 0
+        {
+            self.animate_search_focus(true);
+        }
+    }
+
+    fn tab_open_opacity(&self, id: u64) -> u8 {
+        match self.opening_tab {
+            Some((opening_id, start)) if opening_id == id => {
+                let progress =
+                    (start.elapsed().as_secs_f32() / TAB_OPEN_DURATION.as_secs_f32()).min(1.0);
+                ((1.0 - (1.0 - progress).powi(3)) * 255.0).round() as u8
+            }
+            _ => 255,
+        }
+    }
+
+    fn animate_tab_open(&mut self) {
+        if self
+            .opening_tab
+            .is_some_and(|(_, start)| start.elapsed() >= TAB_OPEN_DURATION)
+        {
+            self.opening_tab = None;
+            unsafe { KillTimer(self.window, TAB_OPEN_TIMER) };
+        }
+        self.repaint();
+    }
+
+    fn animate_search_focus(&mut self, immediate: bool) {
+        let focused = unsafe { GetFocus() };
+        let mut animating = false;
+        for (opacity, field) in self
+            .search_focus_opacity
+            .iter_mut()
+            .zip([self.address, self.settings_search])
+        {
+            let target = if focused == field { 255 } else { 0 };
+            *opacity = if immediate {
+                target
+            } else if target == 255 {
+                opacity.saturating_add(32)
+            } else {
+                opacity.saturating_sub(32)
+            };
+            animating |= *opacity != target;
+        }
+        self.repaint();
+        if !animating {
+            unsafe { KillTimer(self.window, SEARCH_FOCUS_TIMER) };
         }
     }
 
@@ -549,6 +645,11 @@ impl App {
             tab.settings = true;
             tab.title = "Settings".into();
             tab.url = SETTINGS_URL.into();
+        }
+        if Self::client_animations_enabled()
+            && unsafe { SetTimer(self.window, TAB_OPEN_TIMER, 15, None) } != 0
+        {
+            self.opening_tab = Some((tab.id, Instant::now()));
         }
         self.tabs.push(tab);
         self.next_id += 1;
@@ -955,7 +1056,10 @@ impl App {
                 popup::Row::item(index as u32, engine.name(), icon, "")
             })
             .collect();
-        if let Some(popup::Choice::Item(index)) = popup::show(self.window, area, options, 260) {
+        let font = self.tabs[self.active].settings.then_some(self.theme.tab);
+        if let Some(popup::Choice::Item(index)) =
+            popup::show_with_font(self.window, area, options, 260, font)
+        {
             self.select_engine(engines[index as usize])?;
             self.focus_content();
         }
@@ -1045,7 +1149,7 @@ impl App {
         let layout = self.layout();
         let x = point.x;
         let y = point.y;
-        if layout.fullscreen {
+        if layout.fullscreen || layout.tab_at(x, y).is_some() {
             return HTCLIENT as isize;
         }
         if unsafe { IsZoomed(self.window) } == 0 {
@@ -1083,7 +1187,6 @@ impl App {
             && !layout.caption.iter().any(|area| paint::inside(*area, x, y))
             && !toolbar.iter().any(|area| paint::inside(*area, x, y))
             && !paint::inside(layout.add, x, y)
-            && !layout.tabs.iter().any(|tab| paint::inside(tab.area, x, y))
         {
             return HTCAPTION as isize;
         }
@@ -1132,6 +1235,7 @@ impl App {
                 Ok(())
             }
             Event::AddressFocus(focused) => {
+                self.start_search_focus_transition();
                 if (unsafe { GetFocus() == self.address }) == focused
                     && !self.tabs[self.active].is_blank()
                 {
@@ -1148,6 +1252,10 @@ impl App {
                 }
                 self.repaint();
                 unsafe { InvalidateRect(self.address, null(), 1) };
+                Ok(())
+            }
+            Event::SettingsFocus => {
+                self.start_search_focus_transition();
                 Ok(())
             }
         }
@@ -1192,7 +1300,7 @@ impl App {
             self.show_profile_menu(layout.profile)?;
         } else if paint::inside(layout.add, x, y) {
             self.add_tab();
-        } else if let Some(tab) = layout.tabs.iter().find(|tab| paint::inside(tab.area, x, y)) {
+        } else if let Some(tab) = layout.tab_at(x, y) {
             if tab.index == self.active && paint::inside(tab.close, x, y) {
                 self.close_tab(tab.index);
             } else {
@@ -1437,19 +1545,29 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             } else if let Ok(mut app) = state.try_borrow_mut() {
                 let result = match message {
                     WM_MOUSEMOVE => {
-                        app.caption_mouse_move(lp);
+                        app.update_chrome_hover(lp);
                         Ok(())
                     }
                     WM_MOUSELEAVE => {
                         app.set_caption_hover(None);
+                        app.set_tab_hover(None);
                         Ok(())
                     }
                     WM_NCMOUSEMOVE => {
                         app.set_caption_hover(None);
+                        app.set_tab_hover(None);
                         return DefWindowProcW(hwnd, message, wp, lp);
                     }
                     WM_TIMER if wp == CAPTION_HOVER_TIMER => {
                         app.animate_caption();
+                        Ok(())
+                    }
+                    WM_TIMER if wp == SEARCH_FOCUS_TIMER => {
+                        app.animate_search_focus(false);
+                        Ok(())
+                    }
+                    WM_TIMER if wp == TAB_OPEN_TIMER => {
+                        app.animate_tab_open();
                         Ok(())
                     }
                     WM_SIZE => {
@@ -1584,8 +1702,11 @@ unsafe extern "system" fn address_proc(
         if id == ADDRESS_EDIT && matches!(message, WM_SETFOCUS | WM_KILLFOCUS) {
             post(parent, Event::AddressFocus(message == WM_SETFOCUS));
         }
-        if id == SETTINGS_SEARCH_EDIT && message == WM_KILLFOCUS {
-            post(parent, Event::SettingsQuery);
+        if id == SETTINGS_SEARCH_EDIT && matches!(message, WM_SETFOCUS | WM_KILLFOCUS) {
+            post(parent, Event::SettingsFocus);
+            if message == WM_KILLFOCUS {
+                post(parent, Event::SettingsQuery);
+            }
         }
         if message == WM_NCDESTROY {
             RemoveWindowSubclass(hwnd, Some(address_proc), id);

@@ -39,7 +39,7 @@ impl Drop for Fonts {
     }
 }
 
-pub(super) fn font(height_px: i32, weight: i32) -> HFONT {
+pub(super) fn font(family: &str, height_px: i32, weight: i32) -> HFONT {
     unsafe {
         CreateFontW(
             -height_px,
@@ -55,7 +55,7 @@ pub(super) fn font(height_px: i32, weight: i32) -> HFONT {
             0,
             CLEARTYPE_QUALITY.into(),
             0,
-            wide("Inter").as_ptr(),
+            wide(family).as_ptr(),
         )
     }
 }

@@ -1,16 +1,27 @@
-.lume { background: #1e2020; color: #e8ebeb; }
+.lume { background: #1e2020; color: #e8ebeb; font-family: "Inter", "Noto Sans", sans-serif; font-size: 14px; }
 .lume .toolbar { padding: 6px 12px; background: #1e2020; }
 .lume button, .lume .address, .lume combobox button { background: #303333; background-image: none; color: #edf0f0; border: 1px solid #494c4c; border-radius: 7px; text-shadow: none; }
+.lume .toolbar button, .lume .tab-close { transition: background-color 120ms ease-out; }
 .lume button:hover { background-color: #3b3e3e; }
 .lume button:disabled { color: #868c8c; }
+.lume button:disabled image { opacity: 0.45; }
+.lume .address { font-family: "Inter", "Noto Sans", sans-serif; font-size: 14px; padding: 4px 10px; transition: border-color 120ms ease-out; }
 .lume .address:focus { border-color: #bac3ff; }
 .lume .shield { color: #ffe193; }
 .lume .tabs, .lume .tabs > header { background: #1e2020; border-color: #343838; }
 .lume .tabs > stack { background: #252727; color: #ebeeee; }
-.lume .tabs tab { background: #1e2020; color: #ced2d2; min-width: 90px; }
+.lume .tabs tab { background: #1e2020; color: #ced2d2; min-width: 90px; transition: background-color 120ms ease-out, box-shadow 120ms ease-out; }
 .lume .tabs tab:checked { background: #343737; color: #f0f3f3; }
+.lume .tabs tab:hover { background: #3a3d3d; color: #f0f3f3; box-shadow: inset 0 -2px 4px rgba(0, 0, 0, 0.35); }
+@keyframes tab-enter { from { opacity: 0.35; } to { opacity: 1; } }
+.lume .tab-enter { animation: tab-enter 150ms ease-out; }
 .lume .tab-close { border: none; padding: 0 4px; min-height: 22px; background: transparent; }
 .lume .brand-title { font-size: 30px; font-weight: bold; color: #f4f3ff; }
 .lume .settings { padding: 28px 42px; }
-.lume .settings-title { font-size: 24px; font-weight: bold; }
+.lume .tabs tab, .lume .settings, .lume .settings label, .lume .settings combobox button {
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 13px;
+    font-weight: 500;
+}
+.lume .settings .settings-title { font-size: 22px; }
 .lume .setting { background: #303333; border-radius: 8px; padding: 12px; }

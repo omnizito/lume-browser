@@ -1,301 +1,211 @@
-use windows_sys::Win32::{Foundation::POINT, Graphics::Gdi::*};
+use kurbo::{BezPath, PathEl, Point};
+use std::{cell::RefCell, collections::HashMap, ptr::null_mut};
 
-#[derive(Clone, Copy)]
-pub(super) enum Glyph {
-    Tab,
-    Window,
-    Private,
-    History,
-    Download,
-    Star,
-    Groups,
-    Extensions,
-    Trash,
-    Zoom,
-    Print,
-    Find,
-    Share,
-    Tools,
-    Info,
-    Edit,
-    Settings,
-    Profile,
-    Appearance,
-    Shield,
-    Speed,
-    Power,
-    Language,
-    Access,
-    Reset,
-    Arrow,
-    Check,
-    Fullscreen,
-    Minus,
-    Plus,
+pub(super) use crate::icon_paths::Glyph;
+use windows_sys::Win32::{
+    Foundation::POINT,
+    Graphics::{Gdi::*, GdiPlus::*},
+};
+
+struct IconRenderer(usize);
+
+impl IconRenderer {
+    fn start() -> Option<Self> {
+        let input = GdiplusStartupInput {
+            GdiplusVersion: 1,
+            ..Default::default()
+        };
+        let mut token = 0;
+        (unsafe { GdiplusStartup(&mut token, &input, null_mut()) } == Ok).then(|| Self(token))
+    }
 }
 
-pub(super) fn draw(dc: HDC, glyph: Glyph, cx: i32, cy: i32, size: i32, color: u32) {
-    use Glyph::*;
-    let segments: &[&[(i32, i32)]] = match glyph {
-        Tab => &[
-            &[(-7, -5), (7, -5), (7, 5), (-7, 5), (-7, -5)],
-            &[(1, -5), (1, -1), (7, -1)],
-        ],
-        Window => &[
-            &[(0, -5), (-6, -5), (-6, 6), (6, 6), (6, 1)],
-            &[(4, -7), (4, 1)],
-            &[(0, -3), (8, -3)],
-        ],
-        Private => &[
-            &[(-7, 0), (7, 0)],
-            &[(-4, 0), (-3, -5), (3, -5), (4, 0)],
-            &[(-6, 3), (-2, 3), (-2, 6), (-6, 6), (-6, 3)],
-            &[(2, 3), (6, 3), (6, 6), (2, 6), (2, 3)],
-            &[(-2, 4), (2, 4)],
-        ],
-        History => &[
-            &[
-                (-6, 0),
-                (-4, -5),
-                (1, -7),
-                (6, -4),
-                (7, 1),
-                (4, 6),
-                (-1, 7),
-                (-6, 4),
-            ],
-            &[(-7, -5), (-7, 0), (-2, 0)],
-            &[(0, -4), (0, 1), (3, 2)],
-        ],
-        Download => &[
-            &[(0, -7), (0, 2)],
-            &[(-4, -2), (0, 2), (4, -2)],
-            &[(-6, 3), (-6, 6), (6, 6), (6, 3)],
-        ],
-        Star => &[&[
-            (0, -7),
-            (2, -2),
-            (7, -2),
-            (3, 1),
-            (5, 7),
-            (0, 4),
-            (-5, 7),
-            (-3, 1),
-            (-7, -2),
-            (-2, -2),
-            (0, -7),
-        ]],
-        Groups => &[
-            &[(-6, -6), (-1, -6), (-1, -1), (-6, -1), (-6, -6)],
-            &[(1, -6), (6, -6), (6, -1), (1, -1), (1, -6)],
-            &[(-6, 1), (-1, 1), (-1, 6), (-6, 6), (-6, 1)],
-            &[(1, 1), (6, 1), (6, 6), (1, 6), (1, 1)],
-        ],
-        Extensions => &[&[
-            (-7, -5),
-            (-2, -5),
-            (-2, -7),
-            (2, -7),
-            (2, -5),
-            (6, -5),
-            (6, -1),
-            (8, -1),
-            (8, 2),
-            (6, 2),
-            (6, 6),
-            (-7, 6),
-            (-7, 2),
-            (-4, 2),
-            (-4, -2),
-            (-7, -2),
-            (-7, -5),
-        ]],
-        Trash => &[
-            &[(-6, -4), (6, -4)],
-            &[(-2, -6), (2, -6)],
-            &[(-4, -4), (-3, 6), (3, 6), (4, -4)],
-            &[(-1, -2), (-1, 4)],
-            &[(1, -2), (1, 4)],
-        ],
-        Zoom | Find => &[
-            &[
-                (-5, -5),
-                (0, -6),
-                (4, -3),
-                (4, 2),
-                (0, 5),
-                (-5, 3),
-                (-6, -1),
-                (-5, -5),
-            ],
-            &[(3, 3), (7, 7)],
-        ],
-        Print => &[
-            &[(-4, -3), (-4, -7), (4, -7), (4, -3)],
-            &[(-4, 4), (-7, 4), (-7, -3), (7, -3), (7, 4), (4, 4)],
-            &[(-4, 1), (4, 1), (4, 7), (-4, 7), (-4, 1)],
-        ],
-        Share => &[
-            &[(-5, -6), (1, -6), (5, -2), (5, 1)],
-            &[(-5, -6), (-5, 6), (1, 6)],
-            &[(0, 3), (8, 3)],
-            &[(4, 0), (8, 3), (4, 6)],
-        ],
-        Tools => &[
-            &[(-7, -2), (7, -2), (7, 6), (-7, 6), (-7, -2)],
-            &[(-3, -2), (-3, -6), (3, -6), (3, -2)],
-            &[(-7, 1), (7, 1)],
-        ],
-        Info => &[
-            &[
-                (-6, -4),
-                (-3, -7),
-                (3, -7),
-                (6, -4),
-                (7, 2),
-                (3, 6),
-                (-3, 6),
-                (-7, 2),
-                (-6, -4),
-            ],
-            &[(0, -3), (0, -2)],
-            &[(0, 0), (0, 4)],
-        ],
-        Edit => &[
-            &[(-6, 6), (-6, 2), (3, -7), (7, -3), (-2, 6), (-6, 6)],
-            &[(1, -5), (5, -1)],
-        ],
-        Settings => &[
-            &[
-                (-2, -7),
-                (2, -7),
-                (3, -4),
-                (6, -4),
-                (7, -1),
-                (5, 1),
-                (6, 4),
-                (4, 6),
-                (1, 5),
-                (-1, 7),
-                (-4, 6),
-                (-4, 3),
-                (-7, 2),
-                (-7, -1),
-                (-4, -2),
-                (-4, -5),
-                (-2, -7),
-            ],
-            &[(-2, 0), (0, -2), (2, 0), (0, 2), (-2, 0)],
-        ],
-        Profile => &[
-            &[
-                (-3, -4),
-                (-1, -7),
-                (2, -7),
-                (4, -4),
-                (2, -1),
-                (-1, -1),
-                (-3, -4),
-            ],
-            &[(-6, 6), (-5, 3), (-2, 1), (2, 1), (5, 3), (6, 6), (-6, 6)],
-        ],
-        Appearance => &[
-            &[(-6, -4), (2, -7), (7, 5), (-1, 7), (-6, -4)],
-            &[(-7, 0), (-7, 6), (-4, 6)],
-        ],
-        Shield => &[
-            &[
-                (0, -8),
-                (6, -5),
-                (6, 2),
-                (4, 5),
-                (0, 7),
-                (-4, 5),
-                (-6, 2),
-                (-6, -5),
-                (0, -8),
-            ],
-            &[(0, -2), (0, 3)],
-        ],
-        Speed => &[
-            &[
-                (-7, 5),
-                (-7, 1),
-                (-4, -4),
-                (0, -6),
-                (5, -4),
-                (7, 0),
-                (7, 5),
-                (-7, 5),
-            ],
-            &[(0, 2), (4, -3)],
-        ],
-        Power => &[
-            &[(0, -7), (0, 0)],
-            &[
-                (-4, -5),
-                (-7, -1),
-                (-6, 4),
-                (-2, 7),
-                (3, 7),
-                (6, 3),
-                (7, -1),
-                (4, -5),
-            ],
-        ],
-        Language => &[
-            &[(-7, -5), (2, -5)],
-            &[(-2, -7), (-2, -5)],
-            &[(-5, -3), (-3, 0), (1, 3)],
-            &[(-1, -5), (-2, 0), (-7, 5)],
-            &[(0, 6), (4, -2), (8, 6)],
-            &[(2, 3), (6, 3)],
-        ],
-        Access => &[
-            &[(0, -7), (0, -5)],
-            &[(-7, -3), (7, -3)],
-            &[(0, -3), (0, 2), (-3, 7)],
-            &[(0, 2), (3, 7)],
-        ],
-        Reset => &[
-            &[
-                (-6, 2),
-                (-6, -2),
-                (-3, -6),
-                (2, -7),
-                (6, -3),
-                (7, 2),
-                (4, 6),
-                (0, 7),
-                (-4, 5),
-            ],
-            &[(-7, -2), (-6, 2), (-2, 0)],
-        ],
-        Arrow => &[&[(-2, -4), (2, 0), (-2, 4)]],
-        Check => &[&[(-5, 0), (-1, 4), (6, -4)]],
-        Fullscreen => &[
-            &[(-6, -2), (-6, -6), (-2, -6)],
-            &[(2, -6), (6, -6), (6, -2)],
-            &[(6, 2), (6, 6), (2, 6)],
-            &[(-2, 6), (-6, 6), (-6, 2)],
-        ],
-        Minus => &[&[(-4, 0), (5, 0)]],
-        Plus => &[&[(-4, 0), (5, 0)], &[(0, -4), (0, 5)]],
-    };
+impl Drop for IconRenderer {
+    fn drop(&mut self) {
+        unsafe { GdiplusShutdown(self.0) };
+    }
+}
+
+thread_local! {
+    static ICON_RENDERER: Option<IconRenderer> = IconRenderer::start();
+}
+
+fn argb(color: u32) -> u32 {
+    0xff00_0000 | (color & 0xff) << 16 | color & 0xff00 | (color >> 16 & 0xff)
+}
+
+pub(super) fn stroke(
+    dc: HDC,
+    (x, y): (i32, i32),
+    scale: f32,
+    width: f32,
+    color: u32,
+    paths: &[&[(i32, i32)]],
+) {
+    let position = |dx, dy| (x as f32 + dx as f32 * scale, y as f32 + dy as f32 * scale);
     unsafe {
-        let pen = CreatePen(PS_SOLID, (size / 13).max(1), color);
+        let mut graphics = null_mut();
+        if ICON_RENDERER.with(Option::is_some) && GdipCreateFromHDC(dc, &mut graphics) == Ok {
+            let mut pen = null_mut();
+            let created = GdipCreatePen1(argb(color), width.max(1.15), UnitPixel, &mut pen) == Ok;
+            if created {
+                GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+                GdipSetPenLineJoin(pen, LineJoinRound);
+                GdipSetPenStartCap(pen, LineCapRound);
+                GdipSetPenEndCap(pen, LineCapRound);
+                for path in paths {
+                    let points: Vec<_> = path
+                        .iter()
+                        .map(|&(dx, dy)| {
+                            let (x, y) = position(dx, dy);
+                            PointF { X: x, Y: y }
+                        })
+                        .collect();
+                    GdipDrawLines(graphics, pen, points.as_ptr(), points.len() as i32);
+                }
+                GdipDeletePen(pen);
+            }
+            GdipDeleteGraphics(graphics);
+            if created {
+                return;
+            }
+        }
+
+        let pen = CreatePen(PS_SOLID, width.round().max(1.0) as i32, color);
         let old = SelectObject(dc, pen);
-        for segment in segments {
-            let points: Vec<_> = segment
+        for path in paths {
+            let points: Vec<_> = path
                 .iter()
-                .map(|(x, y)| POINT {
-                    x: cx + x * size / 16,
-                    y: cy + y * size / 16,
+                .map(|&(dx, dy)| {
+                    let (x, y) = position(dx, dy);
+                    POINT {
+                        x: x.round() as i32,
+                        y: y.round() as i32,
+                    }
                 })
                 .collect();
             Polyline(dc, points.as_ptr(), points.len() as i32);
         }
         SelectObject(dc, old);
         DeleteObject(pen);
+    }
+}
+
+thread_local! {
+    static PATHS: RefCell<HashMap<Glyph, Vec<BezPath>>> = RefCell::default();
+}
+
+pub(super) fn draw(dc: HDC, glyph: Glyph, cx: i32, cy: i32, size: i32, color: u32) {
+    unsafe {
+        let mut graphics = null_mut();
+        if !ICON_RENDERER.with(Option::is_some) || GdipCreateFromHDC(dc, &mut graphics) != Ok {
+            return;
+        }
+        GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+        let scale = size as f32 / 20.0;
+        let mut pen = null_mut();
+        let mut path = null_mut();
+        if GdipCreatePen1(argb(color), (1.9 * scale).max(1.15), UnitPixel, &mut pen) == Ok {
+            GdipSetPenLineJoin(pen, LineJoinRound);
+            GdipSetPenStartCap(pen, LineCapRound);
+            GdipSetPenEndCap(pen, LineCapRound);
+            if GdipCreatePath(FillModeAlternate, &mut path) == Ok {
+                PATHS.with_borrow_mut(|cache| {
+                    let outlines = cache.entry(glyph).or_insert_with(|| {
+                        glyph
+                            .paths()
+                            .iter()
+                            .filter_map(|path| BezPath::from_svg(path).ok())
+                            .collect()
+                    });
+                    for outline in outlines {
+                        append_path(path, outline, (cx, cy), scale);
+                    }
+                });
+                GdipDrawPath(graphics, pen, path);
+                GdipDeletePath(path);
+            }
+            GdipDeletePen(pen);
+        }
+        GdipDeleteGraphics(graphics);
+    }
+}
+
+fn append_path(path: *mut GpPath, outline: &BezPath, (x, y): (i32, i32), scale: f32) {
+    let horizontal = |p: Point| x as f32 + (p.x as f32 - 12.0) * scale;
+    let vertical = |p: Point| y as f32 + (p.y as f32 - 12.0) * scale;
+    let mut previous = Point::ZERO;
+    let mut first = Point::ZERO;
+    let curve = |from, a, b, to| unsafe {
+        GdipAddPathBezier(
+            path,
+            horizontal(from),
+            vertical(from),
+            horizontal(a),
+            vertical(a),
+            horizontal(b),
+            vertical(b),
+            horizontal(to),
+            vertical(to),
+        )
+    };
+    for &element in outline.elements() {
+        previous = match element {
+            PathEl::MoveTo(to) => {
+                unsafe { GdipStartPathFigure(path) };
+                first = to;
+                to
+            }
+            PathEl::LineTo(to) => {
+                unsafe {
+                    GdipAddPathLine(
+                        path,
+                        horizontal(previous),
+                        vertical(previous),
+                        horizontal(to),
+                        vertical(to),
+                    )
+                };
+                to
+            }
+            PathEl::QuadTo(control, to) => {
+                curve(
+                    previous,
+                    previous.lerp(control, 2.0 / 3.0),
+                    to.lerp(control, 2.0 / 3.0),
+                    to,
+                );
+                to
+            }
+            PathEl::CurveTo(a, b, to) => {
+                curve(previous, a, b, to);
+                to
+            }
+            PathEl::ClosePath => {
+                unsafe { GdipClosePathFigure(path) };
+                first
+            }
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_icon_paths_render_as_vectors() {
+        use Glyph::*;
+        for glyph in [
+            Tab, Window, Private, History, Download, Star, Groups, Extensions, Trash, Zoom, Print,
+            Find, Share, Tools, Info, Edit, Settings, Profile, Appearance, Shield, Speed, Power,
+            Language, Access, Reset, Arrow, Check, Fullscreen, Minus, Plus, Back, Forward, Reload,
+            Menu, Close, Globe,
+        ] {
+            assert!(!glyph.paths().is_empty());
+            for path in glyph.paths() {
+                assert!(!BezPath::from_svg(path).unwrap().is_empty(), "{path}");
+            }
+        }
     }
 }

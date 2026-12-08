@@ -5,6 +5,7 @@ mod address;
 mod blocking;
 #[cfg(windows)]
 mod browser;
+mod icon_paths;
 mod preferences;
 mod search;
 mod shortcuts;

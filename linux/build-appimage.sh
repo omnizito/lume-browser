@@ -27,6 +27,7 @@ install -Dm644 linux/lume.desktop "$appdir/lume.desktop"
 install -Dm644 linux/lume.desktop "$appdir/usr/share/applications/lume.desktop"
 install -Dm644 README.md "$appdir/usr/share/doc/lume/README.md"
 install -Dm644 THIRD_PARTY_NOTICES.md "$appdir/usr/share/doc/lume/THIRD_PARTY_NOTICES.md"
+install -Dm644 assets/Lucide-LICENSE.txt "$appdir/usr/share/doc/lume/Lucide-LICENSE.txt"
 mkdir -p "$appdir/usr/share/icons/hicolor/256x256/apps" "$(dirname -- "$output")"
 
 python3 - "$appdir" <<'PY'

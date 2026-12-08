@@ -39,6 +39,7 @@ On systems without FUSE, run `./Lume-x86_64.AppImage --appimage-extract-and-run`
 - **Search from the address bar.** Choose DuckDuckGo, Google, Brave Search, Bing, or Ecosia in Settings. DuckDuckGo is the default.
 - **Block ads and trackers.** Brave's `adblock-rust` engine uses bundled EasyList and EasyPrivacy rules. The toolbar shows blocked request counts and lets you toggle protection by tab.
 - **Start browsing quickly.** Web views start when you navigate, so new tabs and Settings can open before the rendering engine starts.
+- **Navigate with clear controls.** Lume uses Lucide vector icons, subtle tab and focus animations, and clickable tabs that reach the top edge of the Windows window.
 - **Use keyboard shortcuts.** `Ctrl+L` selects the address bar, `Ctrl+T` opens a tab, `Ctrl+W` closes the current tab, and `Ctrl+,` opens Settings.
 
 The Windows app uses WebView2 and adds private windows, a memory saver, more layout options, and site-specific cosmetic filtering. The Linux app uses GTK 3 and WebKitGTK and filters network requests. Lume's interface defaults to English on both platforms.
@@ -69,4 +70,4 @@ The package is written to `dist/Lume-x86_64.AppImage`. The [Linux smoke test](li
 
 ## Credits
 
-Lume's desktop design draws inspiration from [Helium](https://github.com/imputnet/helium-windows). See the [third-party notices](THIRD_PARTY_NOTICES.md) for Brave's blocking engine, EasyList, EasyPrivacy, and Inter.
+Lume's desktop design draws inspiration from [Helium](https://github.com/imputnet/helium-windows). See the [third-party notices](THIRD_PARTY_NOTICES.md) for Brave's blocking engine, EasyList, EasyPrivacy, Inter, and Lucide.

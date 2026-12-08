@@ -16,7 +16,7 @@ SetCompressor /SOLID lzma
   !define LUME_OUTPUT "..\dist\Lume-Windows-x64-Setup.exe"
 !endif
 !ifndef LUME_VERSION
-  !define LUME_VERSION "0.1.0"
+  !define LUME_VERSION "0.1.1"
 !endif
 
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"
@@ -64,6 +64,7 @@ Section "Lume" Program
     Abort
   SetOverwrite on
   File "..\assets\Inter-OFL.txt"
+  File "..\assets\Lucide-LICENSE.txt"
   File "..\THIRD_PARTY_NOTICES.md"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
@@ -98,6 +99,7 @@ Section "Uninstall"
   RMDir "$SMPROGRAMS\${APP_ID}"
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
   Delete "$INSTDIR\Inter-OFL.txt"
+  Delete "$INSTDIR\Lucide-LICENSE.txt"
   Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"

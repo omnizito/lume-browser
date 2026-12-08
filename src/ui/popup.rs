@@ -466,7 +466,7 @@ impl Menu {
                         self.text(
                             dc,
                             &format!("{percent}%"),
-                            rect(right - self.s(135), y, right - self.s(102), y + h),
+                            rect(right - self.s(142), y, right - self.s(94), y + h),
                             0x00d0d0d0,
                             DT_CENTER,
                         );
@@ -527,6 +527,16 @@ pub(super) fn dismiss(owner: HWND) {
 }
 
 pub(super) fn show(owner: HWND, anchor: RECT, rows: Vec<Row>, width: i32) -> Option<Choice> {
+    show_with_font(owner, anchor, rows, width, None)
+}
+
+pub(super) fn show_with_font(
+    owner: HWND,
+    anchor: RECT,
+    rows: Vec<Row>,
+    width: i32,
+    inherited_font: Option<HFONT>,
+) -> Option<Choice> {
     if rows.is_empty() {
         return None;
     }
@@ -564,7 +574,7 @@ pub(super) fn show(owner: HWND, anchor: RECT, rows: Vec<Row>, width: i32) -> Opt
             dpi,
             monitor_info.rcWork,
         );
-        let font = branding::font(13 * dpi / 96, 400);
+        let font = inherited_font.unwrap_or_else(|| branding::font("Segoe UI", 14 * dpi / 96, 400));
         let menu = RefCell::new(Menu {
             origin: root.bounds,
             root,
@@ -593,7 +603,9 @@ pub(super) fn show(owner: HWND, anchor: RECT, rows: Vec<Row>, width: i32) -> Opt
             null(),
         );
         if window.is_null() {
-            DeleteObject(font);
+            if inherited_font.is_none() {
+                DeleteObject(font);
+            }
             return None;
         }
         SetWindowLongPtrW(
@@ -630,7 +642,9 @@ pub(super) fn show(owner: HWND, anchor: RECT, rows: Vec<Row>, width: i32) -> Opt
         if restore && !previous_focus.is_null() && IsWindow(previous_focus) != 0 {
             SetFocus(previous_focus);
         }
-        DeleteObject(font);
+        if inherited_font.is_none() {
+            DeleteObject(font);
+        }
         menu.into_inner().result
     }
 }

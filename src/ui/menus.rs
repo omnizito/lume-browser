@@ -203,7 +203,7 @@ impl App {
         if layout.fullscreen {
             return Ok(false);
         }
-        let Some(tab) = layout.tabs.iter().find(|tab| paint::inside(tab.area, x, y)) else {
+        let Some(tab) = layout.tab_at(x, y) else {
             return Ok(false);
         };
         let index = tab.index;

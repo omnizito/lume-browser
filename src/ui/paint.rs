@@ -1,7 +1,11 @@
-use super::{App, Tab, branding, settings, wide};
+use super::{
+    App, Tab, branding,
+    glyph::{self, Glyph},
+    settings, wide,
+};
 use crate::preferences::{BrowserLayout, Options, Switch};
 use windows_sys::Win32::{
-    Foundation::{HWND, POINT, RECT},
+    Foundation::{HWND, RECT},
     Graphics::Gdi::*,
     UI::{
         HiDpi::GetDpiForWindow,
@@ -55,6 +59,7 @@ pub(super) struct TabLayout {
     pub index: usize,
     pub area: RECT,
     pub close: RECT,
+    top_hit_end: i32,
 }
 
 pub(super) struct Layout {
@@ -66,7 +71,6 @@ pub(super) struct Layout {
     pub forward: RECT,
     pub reload: RECT,
     pub address: RECT,
-    pub address_edit: RECT,
     pub shield: RECT,
     pub extensions: RECT,
     pub profile: RECT,
@@ -84,6 +88,13 @@ pub(super) struct Layout {
 }
 
 impl Layout {
+    pub(super) fn tab_at(&self, x: i32, y: i32) -> Option<&TabLayout> {
+        self.tabs.iter().find(|tab| {
+            inside(tab.area, x, y)
+                || (y >= 0 && y < tab.top_hit_end && x >= tab.area.left && x < tab.area.right)
+        })
+    }
+
     pub(super) fn new(
         window: HWND,
         dpi: i32,
@@ -145,7 +156,18 @@ impl Layout {
                 };
                 let area = rect(x, y, x + tab_width - s(3), y + s(28));
                 let close = rect(area.right - s(24), y + s(1), area.right - s(2), y + s(27));
-                TabLayout { index, area, close }
+                TabLayout {
+                    index,
+                    area,
+                    close,
+                    top_hit_end: if vertical {
+                        0
+                    } else if reversed {
+                        s(3)
+                    } else {
+                        y
+                    },
+                }
             })
             .collect();
         let add_x = if vertical {
@@ -229,12 +251,6 @@ impl Layout {
                 address_end,
                 toolbar_y + s(29),
             ),
-            address_edit: rect(
-                address_start + s(30),
-                toolbar_y + s(5),
-                address_end - s(11),
-                toolbar_y + s(25),
-            ),
             shield: rect(
                 actions_right - s(134),
                 toolbar_y,
@@ -298,8 +314,12 @@ pub(super) struct Theme {
     pub dpi: i32,
     app_icon: HICON,
     pub normal: HFONT,
+    pub(super) search: HFONT,
+    search_line_height: i32,
     pub(super) tab: HFONT,
-    pub(super) heading: HFONT,
+    tab_line_height: i32,
+    heading: HFONT,
+    pub(super) settings_title: HFONT,
     pub(super) bold: HFONT,
 }
 
@@ -337,19 +357,45 @@ pub(super) fn edit_color(dc: HDC, settings_field: bool, address_focused: bool) -
 impl Theme {
     pub(super) fn new(window: HWND) -> Self {
         let dpi = unsafe { GetDpiForWindow(window) }.max(96) as i32;
-        let font = |height, weight| branding::font(height * dpi / 96, weight);
+        let font = |height, weight| branding::font("Segoe UI", height * dpi / 96, weight);
+        let search = font(14, 400);
+        let tab = font(13, 500);
         Self {
             dpi,
             app_icon: branding::icon(16 * dpi / 96),
             normal: font(14, 400),
-            tab: font(12, 400),
-            heading: font(21, 700),
-            bold: font(14, 700),
+            search,
+            search_line_height: measure_line_height(window, search, 19 * dpi / 96),
+            tab,
+            tab_line_height: measure_line_height(window, tab, 16 * dpi / 96),
+            heading: branding::font("Inter", 22 * dpi / 96, 700),
+            settings_title: font(22, 500),
+            bold: font(14, 600),
         }
     }
 
     pub(super) fn s(&self, value: i32) -> i32 {
         value * self.dpi / 96
+    }
+
+    pub(super) fn address_edit_rect(&self, field: RECT) -> RECT {
+        self.edit_rect(field, 30, 11, self.search_line_height)
+    }
+
+    pub(super) fn settings_search_rect(&self, field: RECT) -> RECT {
+        self.edit_rect(field, 40, 12, self.tab_line_height)
+    }
+
+    fn edit_rect(&self, field: RECT, left: i32, right: i32, font_height: i32) -> RECT {
+        let field_height = (field.bottom - field.top).max(0);
+        let line_height = font_height.min(field_height);
+        let top = field.top + (field_height - line_height) / 2;
+        rect(
+            field.left + self.s(left),
+            top,
+            field.right - self.s(right),
+            top + line_height,
+        )
     }
 
     pub(super) fn paint(&self, app: &App) {
@@ -408,29 +454,68 @@ impl Theme {
         for item in &layout.tabs {
             let active = item.index == app.active;
             let current = &app.tabs[item.index];
-            if active {
-                rounded(dc, item.area, s(15), OMNIBOX, OMNIBOX);
-            } else if item.index.abs_diff(app.active) > 1 {
-                let edge = item.area.right + s(1);
-                fill(dc, rect(edge, s(10), edge + 1, s(26)), DIM);
-            }
+            let hovered = app.hovered_tab == Some(current.id);
+            let opacity = app.tab_open_opacity(current.id);
+            let surface = if hovered {
+                let mut shadow = inset(item.area, -s(1));
+                shadow.top += s(1);
+                shadow.bottom += s(2);
+                let shade = rgb(19, 20, 20);
+                rounded(dc, shadow, s(17), shade, shade);
+                let surface = blend(
+                    FRAME,
+                    if active { rgb(62, 65, 66) } else { OMNIBOX },
+                    opacity,
+                );
+                rounded(
+                    dc,
+                    item.area,
+                    s(15),
+                    surface,
+                    blend(FRAME, rgb(71, 74, 74), opacity),
+                );
+                surface
+            } else if active {
+                let surface = blend(FRAME, OMNIBOX, opacity);
+                rounded(dc, item.area, s(15), surface, surface);
+                surface
+            } else {
+                if item.index.abs_diff(app.active) > 1 {
+                    let edge = item.area.right + s(1);
+                    fill(
+                        dc,
+                        rect(
+                            edge,
+                            item.area.top + s(6),
+                            edge + 1,
+                            item.area.bottom - s(6),
+                        ),
+                        DIM,
+                    );
+                }
+                FRAME
+            };
             let x = item.area.left + s(14);
-            let y = center(item.area).1;
-            let tint = if active { TEXT } else { MUTED };
+            let rise = (s(3) * i32::from(255 - opacity) + 127) / 255;
+            let y = center(item.area).1 + rise;
+            let tint = blend(
+                surface,
+                if active || hovered { TEXT } else { MUTED },
+                opacity,
+            );
             if current.is_blank() || current.settings {
                 self.brand_icon(dc, x, y);
             } else {
-                self.circle(dc, x, y, 6, if active { OMNIBOX } else { FRAME }, MUTED);
-                self.icon(dc, x, y, &[(-5, -1), (-1, -3), (3, 0), (2, 5)], MUTED);
+                glyph::draw(dc, Glyph::Globe, x, y, s(14), tint);
             }
             self.text(
                 dc,
                 &current.title,
                 rect(
                     item.area.left + s(28),
-                    item.area.top,
+                    item.area.top + rise,
                     item.close.left - s(3),
-                    item.area.bottom,
+                    item.area.bottom + rise,
                 ),
                 tint,
                 self.tab,
@@ -438,7 +523,7 @@ impl Theme {
             );
             if active {
                 let (x, y) = center(item.close);
-                self.cross(dc, x, y, 3, tint);
+                self.cross(dc, x, y + rise, 3, tint);
             }
         }
         self.plus(dc, center(layout.add), MUTED);
@@ -509,52 +594,28 @@ impl Theme {
                 let _ = page.web.CanGoForward(&mut forward);
             }
         }
-        let (x, y) = center(layout.back);
-        self.icon(
-            dc,
-            x,
-            y,
-            &[(0, -5), (-5, 0), (0, 5), (-5, 0), (6, 0)],
-            if back.as_bool() { MUTED } else { DIM },
-        );
-        let (x, y) = center(layout.forward);
-        self.icon(
-            dc,
-            x,
-            y,
-            &[(0, -5), (5, 0), (0, 5), (5, 0), (-6, 0)],
-            if forward.as_bool() { MUTED } else { DIM },
-        );
-        let (x, y) = center(layout.reload);
-        self.icon(
-            dc,
-            x,
-            y,
-            &[
-                (5, -2),
-                (3, -5),
-                (-2, -6),
-                (-6, -3),
-                (-6, 2),
-                (-2, 6),
-                (3, 5),
-                (5, 2),
-            ],
-            MUTED,
-        );
-        self.icon(dc, x, y, &[(6, -6), (6, -1), (1, -1)], MUTED);
+        for (area, icon, enabled) in [
+            (layout.back, Glyph::Back, back.as_bool()),
+            (layout.forward, Glyph::Forward, forward.as_bool()),
+            (layout.reload, Glyph::Reload, true),
+        ] {
+            let (x, y) = center(area);
+            glyph::draw(dc, icon, x, y, s(16), if enabled { TEXT } else { DIM });
+        }
 
         let focused = unsafe { GetFocus() } == app.address;
         let field = if focused { OMNIBOX_FOCUS } else { OMNIBOX };
-        if focused {
-            rounded(dc, inset(layout.address, -s(1)), s(19), ACCENT, ACCENT);
+        let focus_opacity = app.search_focus_opacity[0];
+        if focus_opacity != 0 {
+            let ring = blend(FRAME, ACCENT, focus_opacity);
+            rounded(dc, inset(layout.address, -s(1)), s(19), ring, ring);
         }
         rounded(
             dc,
             layout.address,
             s(17),
             field,
-            if focused { ACCENT } else { field },
+            search_focus_outline(field, focus_opacity),
         );
         if app.preferences.options.enabled(Switch::Progress)
             && tab
@@ -574,59 +635,23 @@ impl Theme {
                 ACCENT,
             );
         }
-        let x = layout.address.left + s(14);
+        let x = layout.address.left + s(15);
         let y = center(layout.address).1;
-        self.circle(
-            dc,
-            x - s(1),
-            y - s(1),
-            if tab.is_blank() { 4 } else { 6 },
-            field,
-            MUTED,
-        );
-        if tab.is_blank() {
-            self.icon(dc, x, y, &[(2, 2), (6, 6)], MUTED);
+        let address_icon = if tab.is_blank() {
+            Glyph::Find
         } else {
-            self.icon(dc, x - s(1), y - s(1), &[(0, 0), (0, 4)], MUTED);
-            fill(dc, rect(x - s(1), y - s(4), x - s(1) + 1, y - s(3)), MUTED);
-        }
+            Glyph::Info
+        };
+        glyph::draw(dc, address_icon, x, y, s(14), MUTED);
 
         self.protection(dc, layout.shield, tab);
-        let (x, y) = center(layout.extensions);
-        self.icon(
-            dc,
-            x,
-            y,
-            &[
-                (-7, -5),
-                (-2, -5),
-                (-2, -7),
-                (0, -8),
-                (2, -7),
-                (2, -5),
-                (6, -5),
-                (6, -2),
-                (8, -1),
-                (8, 1),
-                (6, 2),
-                (6, 6),
-                (-7, 6),
-                (-7, 2),
-                (-5, 2),
-                (-4, 0),
-                (-5, -2),
-                (-7, -2),
-                (-7, -5),
-            ],
-            MUTED,
-        );
-        let (x, y) = center(layout.profile);
-        self.circle(dc, x, y, 7, FRAME, MUTED);
-        self.circle(dc, x, y - s(2), 2, FRAME, MUTED);
-        self.icon(dc, x, y, &[(-4, 4), (-2, 2), (2, 2), (4, 4)], MUTED);
-        let (x, y) = center(layout.menu);
-        for offset in [-5, 0, 5] {
-            self.circle(dc, x, y + s(offset), 1, MUTED, MUTED);
+        for (area, icon) in [
+            (layout.extensions, Glyph::Extensions),
+            (layout.profile, Glyph::Profile),
+            (layout.menu, Glyph::Menu),
+        ] {
+            let (x, y) = center(area);
+            glyph::draw(dc, icon, x, y, s(16), MUTED);
         }
     }
 
@@ -638,41 +663,9 @@ impl Theme {
         } else if count == 0 {
             rgb(255, 202, 25)
         } else {
-            rgb(171, 29, 34)
+            rgb(255, 131, 117)
         };
-        let points = [
-            (0, -8),
-            (7, -5),
-            (7, 2),
-            (5, 5),
-            (0, 8),
-            (-5, 5),
-            (-7, 2),
-            (-7, -5),
-        ];
-        let points = self.points(x, y, &points);
-        unsafe {
-            let brush = CreateSolidBrush(color);
-            let pen = CreatePen(PS_SOLID, 1, color);
-            let old_brush = SelectObject(dc, brush);
-            let old_pen = SelectObject(dc, pen);
-            Polygon(dc, points.as_ptr(), points.len() as i32);
-            SelectObject(dc, old_brush);
-            SelectObject(dc, old_pen);
-            DeleteObject(brush);
-            DeleteObject(pen);
-        }
-        self.icon(
-            dc,
-            x,
-            y,
-            &[(-2, 4), (-2, -4), (3, -4), (3, -1), (-2, -1)],
-            if count == 0 && tab.protection {
-                FRAME
-            } else {
-                TEXT
-            },
-        );
+        glyph::draw(dc, Glyph::Shield, x, y, self.s(17), color);
     }
 
     fn new_tab(&self, dc: HDC, app: &App, layout: &Layout) {
@@ -711,14 +704,7 @@ impl Theme {
         }
         let (x, y) = center(layout.customize);
         rounded(dc, layout.customize, s(32), CHIP, CHIP);
-        self.icon(
-            dc,
-            x,
-            y,
-            &[(-6, 6), (-6, 2), (3, -7), (7, -3), (-2, 6), (-6, 6)],
-            TEXT,
-        );
-        self.icon(dc, x, y, &[(1, -5), (5, -1)], TEXT);
+        glyph::draw(dc, Glyph::Edit, x, y, s(18), TEXT);
     }
 
     fn shortcut_dialog(&self, dc: HDC, layout: &Layout) {
@@ -803,25 +789,9 @@ impl Theme {
         }
     }
 
-    fn points(&self, x: i32, y: i32, points: &[(i32, i32)]) -> Vec<POINT> {
-        points
-            .iter()
-            .map(|&(dx, dy)| POINT {
-                x: x + self.s(dx),
-                y: y + self.s(dy),
-            })
-            .collect()
-    }
-
     fn icon(&self, dc: HDC, x: i32, y: i32, points: &[(i32, i32)], color: u32) {
-        let points = self.points(x, y, points);
-        unsafe {
-            let pen = CreatePen(PS_SOLID, self.s(1).max(1), color);
-            let old = SelectObject(dc, pen);
-            Polyline(dc, points.as_ptr(), points.len() as i32);
-            SelectObject(dc, old);
-            DeleteObject(pen);
-        }
+        let scale = self.dpi as f32 / 96.0;
+        glyph::stroke(dc, (x, y), scale, scale * 1.4, color, &[points]);
     }
 
     fn brand_icon(&self, dc: HDC, x: i32, y: i32) {
@@ -841,26 +811,17 @@ impl Theme {
         };
     }
 
-    fn circle(&self, dc: HDC, x: i32, y: i32, radius: i32, base: u32, line: u32) {
-        let r = self.s(radius);
-        rounded(
-            dc,
-            rect(x - r, y - r, x + r + 1, y + r + 1),
-            r * 2 + 1,
-            base,
-            line,
-        );
-    }
-
     fn cross(&self, dc: HDC, x: i32, y: i32, size: i32, color: u32) {
-        self.icon(dc, x, y, &[(-size, -size), (size, size)], color);
-        self.icon(dc, x, y, &[(-size, size), (size, -size)], color);
+        glyph::draw(dc, Glyph::Close, x, y, self.s(size * 2 + 4), color);
     }
 
     fn plus(&self, dc: HDC, (x, y): (i32, i32), color: u32) {
-        self.icon(dc, x, y, &[(-5, 0), (6, 0)], color);
-        self.icon(dc, x, y, &[(0, -5), (0, 6)], color);
+        glyph::draw(dc, Glyph::Plus, x, y, self.s(17), color);
     }
+}
+
+pub(super) fn search_focus_outline(base: u32, opacity: u8) -> u32 {
+    blend(base, ACCENT, opacity)
 }
 
 fn blend(base: u32, hover: u32, opacity: u8) -> u32 {
@@ -876,10 +837,35 @@ fn blend(base: u32, hover: u32, opacity: u8) -> u32 {
 impl Drop for Theme {
     fn drop(&mut self) {
         unsafe {
-            for object in [self.normal, self.tab, self.heading, self.bold] {
+            for object in [
+                self.normal,
+                self.search,
+                self.tab,
+                self.heading,
+                self.settings_title,
+                self.bold,
+            ] {
                 DeleteObject(object);
             }
         }
+    }
+}
+
+fn measure_line_height(window: HWND, font: HFONT, fallback: i32) -> i32 {
+    let mut metrics = TEXTMETRICW::default();
+    unsafe {
+        let dc = GetDC(window);
+        if !dc.is_null() {
+            let old = SelectObject(dc, font);
+            GetTextMetricsW(dc, &mut metrics);
+            SelectObject(dc, old);
+            ReleaseDC(window, dc);
+        }
+    }
+    if metrics.tmHeight > 0 {
+        metrics.tmHeight
+    } else {
+        fallback
     }
 }
 
