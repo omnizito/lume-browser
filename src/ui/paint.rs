@@ -18,7 +18,7 @@ pub(super) const FRAME: u32 = rgb(30, 32, 32);
 const PANEL: u32 = rgb(37, 39, 39);
 pub(super) const LINE: u32 = rgb(54, 57, 57);
 const OMNIBOX: u32 = rgb(51, 53, 53);
-const OMNIBOX_FOCUS: u32 = rgb(58, 60, 60);
+pub(super) const OMNIBOX_FOCUS: u32 = rgb(58, 60, 60);
 const TEXT: u32 = rgb(238, 239, 239);
 const MUTED: u32 = rgb(191, 194, 194);
 const DIM: u32 = rgb(103, 107, 107);
@@ -622,14 +622,21 @@ impl Theme {
 
         let focused = unsafe { GetFocus() } == app.address;
         let field = if focused { OMNIBOX_FOCUS } else { OMNIBOX };
-        let focus_opacity = app.search_focus_opacity[0];
-        rounded(
-            dc,
-            layout.address,
-            s(18),
-            field,
-            search_focus_outline(field, focus_opacity),
-        );
+        let joined = focused && app.suggestions.is_open();
+        let outline = if focused && !joined {
+            rgb(70, 73, 73)
+        } else {
+            field
+        };
+        rounded(dc, layout.address, s(18), field, outline);
+        if joined {
+            let area = layout.address;
+            fill(
+                dc,
+                rect(area.left, area.bottom - s(9), area.right, area.bottom),
+                field,
+            );
+        }
         if app.preferences.options.enabled(Switch::Progress)
             && tab
                 .page

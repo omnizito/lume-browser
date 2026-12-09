@@ -794,7 +794,7 @@ impl View {
             self.search,
             self.s(14),
             SEARCH_FIELD,
-            super::paint::search_focus_outline(SEARCH_FIELD, app.search_focus_opacity[1]),
+            super::paint::search_focus_outline(SEARCH_FIELD, app.settings_focus_opacity),
         );
         glyph::draw(
             dc,

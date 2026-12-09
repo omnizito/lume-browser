@@ -16,7 +16,11 @@
     box-shadow: none;
     transition: background-color 120ms ease-out, border-color 120ms ease-out;
 }
-.lume .address:focus { background-color: #3a3c3c; border-color: #bac3ff; outline-width: 0; }
+.lume .address:focus { background-color: #3a3c3c; border-color: #464949; outline-width: 0; }
+.lume .address.suggestions-open:focus { border-color: #3a3c3c; border-radius: 9px 9px 0 0; }
+window.popup > frame > border { border-width: 0; }
+window.popup treeview.view { background-color: #3a3c3c; color: #edf0f0; font-family: "Inter", "Noto Sans", sans-serif; font-size: 13px; }
+window.popup treeview.view:selected { background-color: #454a50; color: #f5f6ff; }
 .lume .address:not(.loading) progress { background: transparent; border: 0; box-shadow: none; min-width: 0; }
 .lume .shield { color: #ffe193; }
 .lume .tabs, .lume .tabs > header { background: #1e2020; border-color: #343838; }

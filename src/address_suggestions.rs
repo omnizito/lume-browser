@@ -14,6 +14,8 @@ pub enum Kind {
     History,
     Shortcut,
     Bookmark,
+    OpenTab,
+    StarterSite,
 }
 
 pub struct Suggestion {
@@ -23,10 +25,173 @@ pub struct Suggestion {
     pub kind: Kind,
 }
 
+pub fn has_matches(rows: &[Suggestion]) -> bool {
+    rows.iter()
+        .any(|row| !matches!(row.kind, Kind::Search | Kind::Address))
+}
+
+pub struct InlineCompletion {
+    pub text: String,
+    pub url: String,
+    // Completion is limited to ASCII addresses, so this is also a native caret offset.
+    pub prefix_len: usize,
+    pub source_url: String,
+}
+
+impl InlineCompletion {
+    pub fn prioritize(&self, rows: &mut [Suggestion]) {
+        if let Some(index) = rows.iter().position(|row| row.url == self.source_url) {
+            rows[..=index].rotate_right(1);
+        }
+    }
+}
+
+pub fn add_open_tabs(
+    rows: &mut Vec<Suggestion>,
+    input: &str,
+    tabs: impl IntoIterator<Item = (String, String)>,
+) {
+    let query = input.trim().to_lowercase();
+    if rows.is_empty() || query.is_empty() {
+        return;
+    }
+    let mut matched = HashSet::new();
+    for (title, raw_url) in tabs {
+        let Some(url) = web_url(&raw_url) else {
+            continue;
+        };
+        let url = url.to_string();
+        if (!title.to_lowercase().contains(&query) && !url.to_lowercase().contains(&query))
+            || !matched.insert(url.clone())
+        {
+            continue;
+        }
+        let detail = display_address(&url);
+        if let Some(row) = rows.iter_mut().find(|row| row.url == url) {
+            *row = Suggestion {
+                title,
+                detail,
+                url,
+                kind: Kind::OpenTab,
+            };
+        } else if rows.len() < 8 {
+            rows.push(Suggestion {
+                title,
+                detail,
+                url,
+                kind: Kind::OpenTab,
+            });
+        }
+    }
+}
+
+fn display_address(url: &str) -> String {
+    url.split_once("://")
+        .map_or(url, |(_, address)| address)
+        .into()
+}
+
+#[derive(Default)]
+pub struct InlineEdit {
+    previous: String,
+    pub completion: Option<InlineCompletion>,
+}
+
+impl InlineEdit {
+    pub fn update(&mut self, input: &str, rows: &[Suggestion], at_end: bool) {
+        let can_extend = at_end && !self.previous.starts_with(input);
+        self.previous.clear();
+        self.previous.push_str(input);
+        self.completion = if can_extend {
+            inline_completion(input, rows)
+        } else {
+            None
+        };
+    }
+
+    pub fn target(&self, displayed: &str) -> Option<String> {
+        let completion = self.completion.as_ref()?;
+        (completion.text == displayed).then(|| completion.url.clone())
+    }
+
+    pub fn selected_suffix(&self, displayed: &str, start: usize, end: usize) -> bool {
+        self.completion.as_ref().is_some_and(|completion| {
+            displayed == completion.text && start == completion.prefix_len && end == displayed.len()
+        })
+    }
+}
+
+fn inline_completion(input: &str, rows: &[Suggestion]) -> Option<InlineCompletion> {
+    if input.is_empty()
+        || !input.is_ascii()
+        || input
+            .chars()
+            .any(|character| character.is_whitespace() || matches!(character, '?' | '#'))
+    {
+        return None;
+    }
+    let (scheme, address) = input
+        .split_once("://")
+        .map_or((None, input), |(scheme, address)| (Some(scheme), address));
+    if address.is_empty() {
+        return None;
+    }
+    let path_start = address.find('/');
+    rows.iter()
+        .filter(|row| {
+            matches!(
+                row.kind,
+                Kind::History | Kind::Bookmark | Kind::Shortcut | Kind::OpenTab
+            )
+        })
+        .chain(rows.iter().filter(|row| row.kind == Kind::StarterSite))
+        .find_map(|row| {
+            let mut url = web_url(&row.url)?;
+            if scheme.is_some_and(|scheme| !url.scheme().eq_ignore_ascii_case(scheme)) {
+                return None;
+            }
+            let origin = url.origin().ascii_serialization();
+            let (_, host) = origin.split_once("://")?;
+            let host = if address
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("www."))
+            {
+                host
+            } else {
+                host.strip_prefix("www.").unwrap_or(host)
+            };
+            let host_part = &address[..path_start.unwrap_or(address.len())];
+            if !host.get(..host_part.len())?.eq_ignore_ascii_case(host_part) {
+                return None;
+            }
+            let rest = if let Some(start) = path_start {
+                if host.len() != start {
+                    return None;
+                }
+                url.path().strip_prefix(&address[start..])?.to_owned()
+            } else {
+                url.set_path("/");
+                host[host_part.len()..].to_owned()
+            };
+            if rest.is_empty() {
+                return None;
+            }
+            url.set_query(None);
+            url.set_fragment(None);
+            Some(InlineCompletion {
+                text: format!("{input}{rest}"),
+                url: url.into(),
+                prefix_len: input.len(),
+                source_url: row.url.clone(),
+            })
+        })
+}
+
 #[derive(Default)]
 pub struct Sources {
     saved: Collections,
     recent: Collections,
+    starter_sites: bool,
 }
 
 impl Sources {
@@ -34,6 +199,7 @@ impl Sources {
         Self {
             saved: imported.load().unwrap_or_default(),
             recent: recent.load().unwrap_or_default(),
+            starter_sites: true,
         }
     }
 
@@ -88,11 +254,7 @@ impl Sources {
                     } else {
                         title.into()
                     },
-                    detail: url
-                        .as_str()
-                        .split_once("://")
-                        .map_or(url.as_str(), |(_, address)| address)
-                        .into(),
+                    detail: display_address(url.as_str()),
                     url: url.into(),
                     kind,
                 },
@@ -120,14 +282,95 @@ impl Sources {
                 .filter_map(|(_, item)| seen.insert(item.url.clone()).then_some(item))
                 .take(6),
         );
+        if self.starter_sites
+            && inline_completion(input, &results).is_none()
+            && let Some(suggestion) = starter_site(&query)
+        {
+            results.push(suggestion);
+        }
         results
     }
+}
+
+fn starter_site(query: &str) -> Option<Suggestion> {
+    // Fixed local fallbacks for profiles that have no matching saved address yet.
+    let (title, domain) = [
+        ("Gmail", "gmail.com"),
+        ("GitHub", "github.com"),
+        ("Google", "google.com"),
+        ("Wikipedia", "wikipedia.org"),
+        ("YouTube", "youtube.com"),
+    ]
+    .into_iter()
+    .find(|(_, domain)| query.len() < domain.len() && domain.starts_with(query))?;
+    Some(Suggestion {
+        title: title.into(),
+        detail: domain.into(),
+        url: format!("https://{domain}/"),
+        kind: Kind::StarterSite,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::import_data::Entry;
+
+    #[test]
+    fn completes_gmail_in_an_empty_profile_and_keeps_saved_sites_first() {
+        let directory = tempfile::tempdir().unwrap();
+        let imported = Store::new(directory.path());
+        let recent = Store::recent(directory.path());
+        let mut sources = Sources::load(&imported, &recent);
+        let rows = sources.suggest("g", SearchEngine::DuckDuckGo, &[]);
+        let mut edit = InlineEdit::default();
+        edit.update("g", &rows, true);
+        assert!(edit.selected_suffix("gmail.com", 1, 9));
+        assert_eq!(
+            edit.target("gmail.com").as_deref(),
+            Some("https://gmail.com/")
+        );
+        recent.record_visit("https://git.example/", "Git").unwrap();
+        sources = Sources::load(&imported, &recent);
+        let rows = sources.suggest("g", SearchEngine::DuckDuckGo, &[]);
+        edit = InlineEdit::default();
+        edit.update("g", &rows, true);
+        assert_eq!(
+            edit.target("git.example").as_deref(),
+            Some("https://git.example/")
+        );
+        let private = Sources::default().suggest("g", SearchEngine::DuckDuckGo, &[]);
+        assert!(inline_completion("g", &private).is_none());
+        assert!(!has_matches(&private));
+    }
+
+    #[test]
+    fn completes_only_the_address_prefix_and_respects_deletions() {
+        let rows = vec![Suggestion {
+            title: "Gmail".into(),
+            detail: "www.gmail.com/mail/inbox".into(),
+            url: "https://www.gmail.com/mail/inbox?account=2#messages".into(),
+            kind: Kind::History,
+        }];
+        let mut edit = InlineEdit::default();
+        edit.update("G", &rows, true);
+        assert!(edit.selected_suffix("Gmail.com", 1, 9));
+        assert_eq!(
+            edit.target("Gmail.com").as_deref(),
+            Some("https://www.gmail.com/")
+        );
+        edit.update("G", &rows, true);
+        assert!(edit.completion.is_none());
+        edit.update("gm", &rows, false);
+        assert!(edit.completion.is_none());
+        edit.update("gmail.com/mail/i", &rows, true);
+        assert_eq!(
+            edit.target("gmail.com/mail/inbox").as_deref(),
+            Some("https://www.gmail.com/mail/inbox")
+        );
+        assert!(inline_completion("mail", &rows).is_none());
+        assert!(inline_completion("gmail.com/mail/inbox?", &rows).is_none());
+    }
 
     #[test]
     fn ranks_and_deduplicates_local_suggestions() {
@@ -146,6 +389,7 @@ mod tests {
                 bookmarks: vec![],
                 history: vec![entry("Previously visited", "https://github.com/")],
             },
+            starter_sites: false,
         };
         let rows = sources.suggest(" GIT ", SearchEngine::Google, &[]);
         assert_eq!(rows.len(), 3);
@@ -153,6 +397,22 @@ mod tests {
         assert!(rows[1].kind == Kind::Bookmark);
         assert_eq!(rows[1].url, "https://github.com/");
         assert_eq!(rows[2].url, "https://example.com/");
+        let mut rows = rows;
+        add_open_tabs(
+            &mut rows,
+            "git",
+            [
+                ("GitHub already open".into(), "https://github.com/".into()),
+                ("GitHub duplicate tab".into(), "https://github.com/".into()),
+                (
+                    "GitHub documentation".into(),
+                    "https://docs.github.com/".into(),
+                ),
+            ],
+        );
+        assert_eq!(rows.len(), 4);
+        assert!(rows[1].kind == Kind::OpenTab);
+        assert_eq!(rows[1].title, "GitHub already open");
         assert!(sources.suggest(" ", SearchEngine::Google, &[]).is_empty());
         assert!(
             Sources::default()

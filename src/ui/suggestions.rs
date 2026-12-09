@@ -19,7 +19,7 @@ use crate::address_suggestions::{Kind, Suggestion};
 use super::{
     Event,
     glyph::{self, Glyph},
-    paint::{self, Theme, rect},
+    paint::{self, OMNIBOX_FOCUS, Theme, rect},
     post, wide,
 };
 
@@ -28,7 +28,9 @@ struct Rows {
     items: Vec<Suggestion>,
     selected: Option<usize>,
     hovered: Option<usize>,
+    preview_first: bool,
     height: i32,
+    padding: i32,
     dpi: i32,
     font: HFONT,
 }
@@ -59,7 +61,13 @@ impl Panel {
         }
     }
 
-    pub fn show(&mut self, anchor: RECT, theme: &Theme, items: Vec<Suggestion>) {
+    pub fn show(
+        &mut self,
+        anchor: RECT,
+        theme: &Theme,
+        items: Vec<Suggestion>,
+        preview_first: bool,
+    ) {
         if items.is_empty() || anchor.right <= anchor.left {
             self.close();
             return;
@@ -99,9 +107,11 @@ impl Panel {
             items,
             selected: None,
             hovered: None,
-            height: theme.s(42),
+            preview_first,
+            height: theme.s(29),
+            padding: theme.s(4),
             dpi: theme.dpi,
-            font: theme.normal,
+            font: theme.search,
         };
         self.place(anchor);
     }
@@ -111,12 +121,15 @@ impl Panel {
             return;
         }
         let rows = self.rows.borrow();
-        let height = rows.items.len() as i32 * rows.height;
+        let padding = rows.padding;
+        let height = rows.items.len() as i32 * rows.height + 2 * padding;
+        let width = anchor.right - anchor.left;
+        let diameter = 11 * rows.dpi / 96;
         drop(rows);
         unsafe {
             let mut point = POINT {
                 x: anchor.left,
-                y: anchor.bottom + 3,
+                y: anchor.bottom,
             };
             ClientToScreen(self.owner, &mut point);
             SetWindowPos(
@@ -124,10 +137,21 @@ impl Panel {
                 HWND_TOP,
                 point.x,
                 point.y,
-                anchor.right - anchor.left,
+                width,
                 height,
                 SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
             );
+            let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
+            if !region.is_null() {
+                let top = CreateRectRgn(0, 0, width, diameter);
+                if !top.is_null() {
+                    CombineRgn(region, region, top, RGN_OR);
+                    DeleteObject(top);
+                }
+                if SetWindowRgn(self.window, region, 1) == 0 {
+                    DeleteObject(region);
+                }
+            }
             InvalidateRect(self.window, null(), 0);
         }
     }
@@ -146,11 +170,11 @@ impl Panel {
         }
     }
 
-    pub fn target(&self, index: Option<usize>) -> Option<String> {
+    pub fn target(&self, index: Option<usize>) -> Option<(Kind, String)> {
         let rows = self.rows.borrow();
         rows.items
             .get(index.or(rows.selected)?)
-            .map(|row| row.url.clone())
+            .map(|row| (row.kind, row.url.clone()))
     }
 }
 
@@ -181,7 +205,7 @@ unsafe extern "system" fn panel_proc(
             && let Some(state) = state.as_ref()
             && let Ok(mut rows) = state.try_borrow_mut()
         {
-            let y = (lp >> 16) as i16 as i32;
+            let y = (lp >> 16) as i16 as i32 - rows.padding;
             let next = if message == WM_MOUSEMOVE && rows.height > 0 && y >= 0 {
                 let mut tracking = TRACKMOUSEEVENT {
                     cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -205,7 +229,7 @@ unsafe extern "system" fn panel_proc(
         {
             match message {
                 WM_LBUTTONUP if rows.height > 0 => {
-                    let y = (lp >> 16) as i16 as i32;
+                    let y = (lp >> 16) as i16 as i32 - rows.padding;
                     if y >= 0 {
                         post(
                             GetWindow(window, GW_OWNER),
@@ -219,22 +243,36 @@ unsafe extern "system" fn panel_proc(
                     let dc = BeginPaint(window, &mut paint);
                     let mut bounds = RECT::default();
                     GetClientRect(window, &mut bounds);
-                    paint::fill(dc, bounds, 0x00343434);
+                    paint::fill(dc, bounds, OMNIBOX_FOCUS);
                     let scale = |px| px * rows.dpi / 96;
+                    let font = SelectObject(dc, rows.font);
+                    SetBkMode(dc, TRANSPARENT as i32);
                     for (index, item) in rows.items.iter().enumerate() {
-                        let top = index as i32 * rows.height;
-                        if rows.selected == Some(index) || rows.hovered == Some(index) {
+                        let top = rows.padding + index as i32 * rows.height;
+                        let bottom = top + rows.height;
+                        let selected = rows.selected.or_else(|| rows.preview_first.then_some(0));
+                        if selected == Some(index) || rows.hovered == Some(index) {
+                            paint::rounded(
+                                dc,
+                                rect(scale(4), top, bounds.right - scale(4), bottom),
+                                scale(10),
+                                0x00504a45,
+                                0x00504a45,
+                            );
+                        }
+                        if selected == Some(index) {
                             paint::fill(
                                 dc,
-                                rect(0, top, bounds.right, top + rows.height),
-                                0x004b4440,
+                                rect(scale(5), top + scale(7), scale(7), bottom - scale(7)),
+                                0x00ffd2bb,
                             );
                         }
                         let icon = match item.kind {
                             Kind::Search => Glyph::Find,
-                            Kind::Address | Kind::Shortcut => Glyph::Globe,
+                            Kind::Address | Kind::Shortcut | Kind::StarterSite => Glyph::Globe,
                             Kind::History => Glyph::History,
                             Kind::Bookmark => Glyph::Star,
+                            Kind::OpenTab => Glyph::Tab,
                         };
                         glyph::draw(
                             dc,
@@ -244,38 +282,49 @@ unsafe extern "system" fn panel_proc(
                             scale(15),
                             0x00dedada,
                         );
-                        let font = SelectObject(dc, rows.font);
-                        SetBkMode(dc, TRANSPARENT as i32);
-                        let middle = top + rows.height / 2;
-                        for (value, color, mut area) in [
-                            (
-                                &item.title,
-                                0x00f5f2ee,
-                                rect(scale(34), top, bounds.right - scale(9), middle + scale(3)),
-                            ),
-                            (
-                                &item.detail,
-                                0x00dbc9bd,
-                                rect(
-                                    scale(34),
-                                    middle,
-                                    bounds.right - scale(9),
-                                    top + rows.height,
-                                ),
-                            ),
-                        ] {
-                            SetTextColor(dc, color);
-                            let text = wide(value);
-                            DrawTextW(
+                        let right = bounds.right - scale(12);
+                        let badge_width = if item.kind == Kind::OpenTab {
+                            scale(105)
+                        } else {
+                            0
+                        };
+                        let text_right = (right - badge_width).max(scale(36));
+                        let left = scale(34);
+                        let title = wide(&item.title);
+                        let mut size = SIZE::default();
+                        GetTextExtentPoint32W(
+                            dc,
+                            title.as_ptr(),
+                            title.len() as i32 - 1,
+                            &mut size,
+                        );
+                        let title_right =
+                            (left + size.cx).min(left + (text_right - left) * 55 / 100);
+                        line_text(dc, &title, rect(left, top, title_right, bottom), 0x00f5f2ee);
+                        let detail = wide(&format!("· {}", item.detail));
+                        line_text(
+                            dc,
+                            &detail,
+                            rect(title_right + scale(7), top, text_right - scale(5), bottom),
+                            0x00ffd8bf,
+                        );
+                        if badge_width != 0 && right - badge_width > left {
+                            let badge = rect(
+                                right - badge_width,
+                                top + scale(4),
+                                right,
+                                bottom - scale(4),
+                            );
+                            paint::rounded(dc, badge, scale(9), 0x0047413c, 0x006e6359);
+                            line_text(
                                 dc,
-                                text.as_ptr(),
-                                -1,
-                                &mut area,
-                                DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                                &wide("Switch to tab"),
+                                rect(badge.left + scale(10), badge.top, badge.right, badge.bottom),
+                                0x00f5f2ee,
                             );
                         }
-                        SelectObject(dc, font);
                     }
+                    SelectObject(dc, font);
                     EndPaint(window, &paint);
                     return 0;
                 }
@@ -283,5 +332,21 @@ unsafe extern "system" fn panel_proc(
             }
         }
         DefWindowProcW(window, message, wp, lp)
+    }
+}
+
+unsafe fn line_text(dc: HDC, text: &[u16], mut area: RECT, color: u32) {
+    if area.right <= area.left {
+        return;
+    }
+    unsafe {
+        SetTextColor(dc, color);
+        DrawTextW(
+            dc,
+            text.as_ptr(),
+            -1,
+            &mut area,
+            DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
     }
 }

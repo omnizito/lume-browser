@@ -48,6 +48,7 @@ use wry::{
 use crate::chromium_windows::{Page, Rect, navigate};
 use crate::{
     address::{interpret_address, web_url},
+    address_suggestions::{Kind as SuggestionKind, add_open_tabs, has_matches},
     import_data::{self, Collections, Selection, Source, SourceKind, Store},
     preferences::{BrowserLayout, Options, Preferences, Switch},
     search::{SearchEngine, SearchPreference},
@@ -121,6 +122,7 @@ pub enum Event {
 }
 
 thread_local! {
+    static UPDATING_ADDRESS: Cell<bool> = const { Cell::new(false) };
     static EVENTS: RefCell<BTreeMap<usize, VecDeque<Event>>> = const { RefCell::new(BTreeMap::new()) };
     static WINDOWS: RefCell<BTreeMap<usize, Box<RefCell<App>>>> = const { RefCell::new(BTreeMap::new()) };
 }
@@ -128,6 +130,11 @@ thread_local! {
 pub fn post(hwnd: HWND, event: Event) {
     EVENTS.with_borrow_mut(|events| {
         let queue = events.entry(hwnd as usize).or_default();
+        if matches!(event, Event::AddressChanged)
+            && matches!(queue.back(), Some(Event::AddressChanged))
+        {
+            return;
+        }
         #[cfg(not(feature = "embedded-chromium"))]
         if let Event::Refresh(id) = event
             && queue
@@ -211,7 +218,7 @@ struct App {
     hovered_toolbar_button: Option<usize>,
     opening_tab: Option<(u64, Instant)>,
     caption_opacity: [u8; 3],
-    search_focus_opacity: [u8; 2],
+    settings_focus_opacity: u8,
     tabs: Vec<Tab>,
     active: usize,
     next_id: u64,
@@ -232,6 +239,7 @@ struct App {
     import_store: Store,
     recent_store: Store,
     suggestion_sources: Option<crate::address_suggestions::Sources>,
+    inline_address: crate::address_suggestions::InlineEdit,
     suggestions: suggestions::Panel,
     imported: Collections,
     import_page: usize,
@@ -280,7 +288,7 @@ impl App {
             hovered_toolbar_button: None,
             opening_tab: None,
             caption_opacity: [0; 3],
-            search_focus_opacity: [0; 2],
+            settings_focus_opacity: 0,
             tabs: vec![tab],
             active: 0,
             next_id: 2,
@@ -303,6 +311,7 @@ impl App {
             import_store: Store::new(&directory),
             recent_store: Store::recent(&directory),
             suggestion_sources: None,
+            inline_address: crate::address_suggestions::InlineEdit::default(),
             suggestions: suggestions::Panel::new(window),
             imported: Collections::default(),
             import_page: 0,
@@ -601,25 +610,20 @@ impl App {
     }
 
     fn animate_search_focus(&mut self, immediate: bool) {
-        let focused = unsafe { GetFocus() };
-        let mut animating = false;
-        for (opacity, field) in self
-            .search_focus_opacity
-            .iter_mut()
-            .zip([self.address, self.settings_search])
-        {
-            let target = if focused == field { 255 } else { 0 };
-            *opacity = if immediate {
-                target
-            } else if target == 255 {
-                opacity.saturating_add(32)
-            } else {
-                opacity.saturating_sub(32)
-            };
-            animating |= *opacity != target;
-        }
+        let target = if unsafe { GetFocus() } == self.settings_search {
+            255
+        } else {
+            0
+        };
+        self.settings_focus_opacity = if immediate {
+            target
+        } else if target == 255 {
+            self.settings_focus_opacity.saturating_add(32)
+        } else {
+            self.settings_focus_opacity.saturating_sub(32)
+        };
         self.repaint();
-        if !animating {
+        if self.settings_focus_opacity == target {
             unsafe { KillTimer(self.window, SEARCH_FOCUS_TIMER) };
         }
     }
@@ -668,12 +672,15 @@ impl App {
         let focused = unsafe { GetFocus() == self.address };
         let value = self.address_value(focused);
         if force || (!focused && self.active_address != value) {
-            unsafe { SetWindowTextW(self.address, wide(&value).as_ptr()) };
+            edit_address_silently(|| unsafe {
+                SetWindowTextW(self.address, wide(&value).as_ptr())
+            });
             self.active_address = value;
         }
     }
 
     fn leave_active(&mut self) {
+        self.dismiss_suggestions();
         self.editing_shortcut = false;
         let tab = &mut self.tabs[self.active];
         if tab.is_blank() {
@@ -996,7 +1003,14 @@ impl App {
                 self.open_settings_tab();
             }
             KeyCommand::ClearData => self.clear_browsing_data()?,
-            KeyCommand::FocusContent => self.focus_content(),
+            KeyCommand::FocusContent => {
+                if self.inline_suffix_selected() {
+                    let (_, end) = edit_selection(self.address);
+                    unsafe { SendMessageW(self.address, EM_SETSEL, end, end as LPARAM) };
+                } else {
+                    self.focus_content();
+                }
+            }
             KeyCommand::Close => self.close_tab(self.active),
             KeyCommand::Next => self.switch((self.active + 1) % self.tabs.len()),
             KeyCommand::Previous => {
@@ -1012,11 +1026,14 @@ impl App {
                 }
             }
             KeyCommand::Go => {
-                if let Some(url) = self.suggestions.target(None) {
+                let input = window_text(self.address);
+                if let Some((kind, url)) = self.suggestions.target(None) {
+                    self.open_address_suggestion(kind, &url)?;
+                } else if let Some(url) = self.inline_address.target(&input) {
                     self.load(&url)?;
                 } else {
                     self.dismiss_suggestions();
-                    self.submit(window_text(self.address))?;
+                    self.submit(input)?;
                 }
             }
             KeyCommand::NextSuggestion => self.suggestions.step(true),
@@ -1032,6 +1049,8 @@ impl App {
             KeyCommand::Escape => {
                 if self.suggestions.is_open() {
                     self.dismiss_suggestions();
+                    self.inline_address
+                        .update(&window_text(self.address), &[], false);
                     return Ok(());
                 }
                 if self.fullscreen {
@@ -1057,8 +1076,30 @@ impl App {
     }
 
     fn dismiss_suggestions(&mut self) {
-        self.suggestions.close();
+        if self.inline_suffix_selected() {
+            edit_address_silently(|| unsafe {
+                SendMessageW(self.address, EM_REPLACESEL, 0, wide("").as_ptr() as LPARAM)
+            });
+        }
+        self.inline_address = crate::address_suggestions::InlineEdit::default();
+        self.close_suggestion_panel();
         self.suggestion_sources = None;
+    }
+
+    fn close_suggestion_panel(&self) {
+        if self.suggestions.is_open() {
+            self.suggestions.close();
+            unsafe { InvalidateRect(self.window, &self.layout().address, 0) };
+        }
+    }
+
+    fn inline_suffix_selected(&self) -> bool {
+        if self.inline_address.completion.is_none() {
+            return false;
+        }
+        let (start, end) = edit_selection(self.address);
+        self.inline_address
+            .selected_suffix(&window_text(self.address), start, end)
     }
 
     fn suggest_address(&mut self) {
@@ -1067,7 +1108,8 @@ impl App {
             || input == self.active_address
             || input.trim().is_empty()
         {
-            self.suggestions.close();
+            self.inline_address.update(&input, &[], false);
+            self.close_suggestion_panel();
             return;
         }
         let sources = self.suggestion_sources.get_or_insert_with(|| {
@@ -1082,9 +1124,60 @@ impl App {
         } else {
             &self.shortcuts.entries
         };
-        let items = sources.suggest(&input, self.search.engine, shortcuts);
-        self.suggestions
-            .show(self.layout().address, &self.theme, items);
+        let mut items = sources.suggest(&input, self.search.engine, shortcuts);
+        add_open_tabs(
+            &mut items,
+            &input,
+            self.tabs
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != self.active)
+                .map(|(_, tab)| (tab.title.clone(), tab.url.clone())),
+        );
+        let end = input.encode_utf16().count();
+        self.inline_address
+            .update(&input, &items, edit_selection(self.address) == (end, end));
+        if !has_matches(&items) {
+            self.close_suggestion_panel();
+            return;
+        }
+        if let Some(completion) = &self.inline_address.completion {
+            completion.prioritize(&mut items);
+            let suffix = wide(&completion.text[completion.prefix_len..]);
+            edit_address_silently(|| unsafe {
+                SendMessageW(self.address, EM_REPLACESEL, 0, suffix.as_ptr() as LPARAM);
+                SendMessageW(
+                    self.address,
+                    EM_SETSEL,
+                    completion.prefix_len,
+                    completion.text.len() as LPARAM,
+                );
+            });
+        }
+        let anchor = self.layout().address;
+        let was_open = self.suggestions.is_open();
+        self.suggestions.show(
+            anchor,
+            &self.theme,
+            items,
+            self.inline_address.completion.is_some(),
+        );
+        if self.suggestions.is_open() != was_open {
+            unsafe { InvalidateRect(self.window, &anchor, 0) };
+        }
+    }
+
+    fn open_address_suggestion(&mut self, kind: SuggestionKind, url: &str) -> Result<()> {
+        if kind == SuggestionKind::OpenTab
+            && let Some(index) =
+                self.tabs.iter().enumerate().find_map(|(index, tab)| {
+                    (index != self.active && tab.url == url).then_some(index)
+                })
+        {
+            self.switch(index);
+            return Ok(());
+        }
+        self.load(url)
     }
 
     fn select_engine(&mut self, engine: SearchEngine) -> Result<()> {
@@ -1630,18 +1723,17 @@ impl App {
                 if !focused {
                     self.dismiss_suggestions();
                 }
-                self.start_search_focus_transition();
                 if (unsafe { GetFocus() == self.address }) == focused
                     && !self.tabs[self.active].is_blank()
                 {
                     let next = self.address_value(focused);
                     if next != self.active_address {
-                        unsafe {
+                        edit_address_silently(|| unsafe {
                             SetWindowTextW(self.address, wide(&next).as_ptr());
                             if focused {
                                 SendMessageW(self.address, EM_SETSEL, 0, -1);
                             }
-                        }
+                        });
                         self.active_address = next;
                     }
                 }
@@ -1659,9 +1751,9 @@ impl App {
             }
             Event::PickSuggestion(index) => {
                 if unsafe { GetFocus() == self.address }
-                    && let Some(url) = self.suggestions.target(Some(index))
+                    && let Some((kind, url)) = self.suggestions.target(Some(index))
                 {
-                    self.load(&url)?;
+                    self.open_address_suggestion(kind, &url)?;
                 }
                 Ok(())
             }
@@ -1796,6 +1888,28 @@ fn window_text(hwnd: HWND) -> String {
     let mut buffer = vec![0u16; count as usize + 1];
     let written = unsafe { GetWindowTextW(hwnd, buffer.as_mut_ptr(), count + 1) };
     String::from_utf16_lossy(&buffer[..written as usize])
+}
+
+fn edit_address_silently<T>(edit: impl FnOnce() -> T) -> T {
+    UPDATING_ADDRESS.with(|updating| {
+        let previous = updating.replace(true);
+        let result = edit();
+        updating.set(previous);
+        result
+    })
+}
+
+fn edit_selection(hwnd: HWND) -> (usize, usize) {
+    let (mut start, mut end) = (0u32, 0u32);
+    unsafe {
+        SendMessageW(
+            hwnd,
+            EM_GETSEL,
+            (&mut start as *mut u32) as WPARAM,
+            (&mut end as *mut u32) as LPARAM,
+        );
+    }
+    (start as usize, end as usize)
 }
 
 pub fn show_error(message: &str) {
@@ -1943,7 +2057,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             && wp as u16 as usize == ADDRESS_EDIT
             && (wp >> 16) as u16 == EN_CHANGE as u16
         {
-            post(hwnd, Event::AddressChanged);
+            if !UPDATING_ADDRESS.get() {
+                post(hwnd, Event::AddressChanged);
+            }
             return 0;
         }
         if message == WM_COMMAND
