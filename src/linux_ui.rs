@@ -22,6 +22,7 @@ use webkit2gtk::{
 
 use crate::{
     address::{interpret_address, web_url},
+    address_suggestions::{Kind, Sources},
     icon_paths::Glyph,
     import_data::{self, IMPORT_DETAIL, Item, PICK_PROFILE, Selection, SourceKind, Store},
     preferences::{BrowserLayout, Options, Preferences, Switch},
@@ -186,6 +187,10 @@ struct Browser {
     preferences: RefCell<Preferences>,
     shortcuts: RefCell<Shortcuts>,
     import_store: Store,
+    recent_store: Store,
+    suggestion_sources: RefCell<Option<Sources>>,
+    suggestion_rows: gtk::ListStore,
+    updating_address: Cell<bool>,
     history: RefCell<Vec<import_data::Entry>>,
     #[cfg(feature = "embedded-chromium")]
     data: PathBuf,
@@ -299,6 +304,10 @@ impl Browser {
             preferences: RefCell::new(Preferences::load(data)),
             shortcuts: RefCell::new(Shortcuts::load(data)),
             import_store: Store::new(data),
+            recent_store: Store::recent(data),
+            suggestion_sources: RefCell::default(),
+            suggestion_rows: gtk::ListStore::new(&[String::static_type(); 4]),
+            updating_address: Cell::new(false),
             history: RefCell::default(),
             #[cfg(feature = "embedded-chromium")]
             data: data.to_owned(),
@@ -388,6 +397,7 @@ impl Browser {
     }
 
     fn connect_controls(self: &Rc<Self>, plus: &gtk::Button) {
+        self.connect_address_suggestions();
         let this = Rc::downgrade(self);
         self.address.connect_activate(move |entry| {
             if let Some(this) = this.upgrade() {
@@ -396,6 +406,11 @@ impl Browser {
         });
         let this = Rc::downgrade(self);
         self.address.connect_has_focus_notify(move |entry| {
+            if !entry.has_focus()
+                && let Some(this) = this.upgrade()
+            {
+                this.dismiss_suggestions();
+            }
             if let Some(this) = this.upgrade()
                 && let Some(index) = this.notebook.current_page()
                 && this.current().is_some_and(|tab| tab.view.get().is_some())
@@ -416,6 +431,7 @@ impl Browser {
         let this = Rc::downgrade(self);
         self.notebook.connect_switch_page(move |_, _, index| {
             if let Some(this) = this.upgrade() {
+                this.dismiss_suggestions();
                 if let Some(previous) = this.active_tab.borrow_mut().take()
                     && previous.view.get().is_none()
                     && !previous.settings
@@ -624,6 +640,88 @@ impl Browser {
         self.address.select_region(0, -1);
     }
 
+    fn connect_address_suggestions(self: &Rc<Self>) {
+        let completion = gtk::EntryCompletion::new();
+        completion.set_model(Some(&self.suggestion_rows));
+        completion.set_minimum_key_length(1);
+        completion.set_popup_set_width(true);
+        completion.set_popup_single_match(true);
+        completion.set_match_func(|_, _, _| true);
+        let icon = gtk::CellRendererPixbuf::new();
+        gtk::prelude::CellLayoutExt::pack_start(&completion, &icon, false);
+        gtk::prelude::CellLayoutExt::add_attribute(&completion, &icon, "icon-name", 0);
+        let text = gtk::CellRendererText::new();
+        text.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        text.set_padding(7, 5);
+        gtk::prelude::CellLayoutExt::pack_start(&completion, &text, true);
+        gtk::prelude::CellLayoutExt::add_attribute(&completion, &text, "text", 1);
+        let detail = gtk::CellRendererText::new();
+        detail.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        detail.set_padding(7, 5);
+        gtk::prelude::CellLayoutExt::pack_start(&completion, &detail, true);
+        gtk::prelude::CellLayoutExt::add_attribute(&completion, &detail, "text", 2);
+
+        let this = Rc::downgrade(self);
+        completion.connect_match_selected(move |_, model, item| {
+            let Ok(url) = model.value(item, 3).get::<String>() else {
+                return glib::Propagation::Stop;
+            };
+            let this = this.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(this) = this.upgrade() {
+                    this.navigate(&url);
+                }
+            });
+            glib::Propagation::Stop
+        });
+        self.address.set_completion(Some(&completion));
+        let this = Rc::downgrade(self);
+        self.address.connect_changed(move |entry| {
+            let Some(this) = this.upgrade() else { return };
+            this.suggestion_rows.clear();
+            let input = entry.text();
+            if !entry.has_focus() || this.updating_address.get() || input.trim().is_empty() {
+                return;
+            }
+            let mut sources = this.suggestion_sources.borrow_mut();
+            let sources = sources.get_or_insert_with(|| {
+                if this.private {
+                    Sources::default()
+                } else {
+                    Sources::load(&this.import_store, &this.recent_store)
+                }
+            });
+            let shortcuts = this.shortcuts.borrow();
+            let links = if this.private {
+                &[][..]
+            } else {
+                &shortcuts.entries
+            };
+            for item in sources.suggest(&input, this.search.borrow().engine, links) {
+                let icon = match item.kind {
+                    Kind::Search => "system-search-symbolic",
+                    Kind::Address | Kind::Shortcut => "web-browser-symbolic",
+                    Kind::History => "document-open-recent-symbolic",
+                    Kind::Bookmark => "starred-symbolic",
+                };
+                this.suggestion_rows.insert_with_values(
+                    None,
+                    &[
+                        (0, &icon),
+                        (1, &item.title),
+                        (2, &item.detail),
+                        (3, &item.url),
+                    ],
+                );
+            }
+        });
+    }
+
+    fn dismiss_suggestions(&self) {
+        self.suggestion_rows.clear();
+        self.suggestion_sources.borrow_mut().take();
+    }
+
     fn submit(self: &Rc<Self>, input: &str) {
         if input.trim().trim_end_matches('/') == "lume://settings" {
             self.open_settings();
@@ -636,6 +734,7 @@ impl Browser {
     }
 
     fn navigate(self: &Rc<Self>, uri: &str) {
+        self.dismiss_suggestions();
         let tab = match self.current() {
             Some(tab) if !tab.settings => tab,
             _ => self.add_tab(false),
@@ -903,7 +1002,9 @@ impl Browser {
                 tab.address_draft.borrow().as_str().into()
             };
             if self.address.text() != uri {
+                self.updating_address.set(true);
                 self.address.set_text(uri.as_str());
+                self.updating_address.set(false);
             }
         }
         let progress = view
@@ -1336,8 +1437,10 @@ impl Browser {
             tab.last_visit.borrow_mut().clear();
         }
         if !self.private {
+            self.report(self.recent_store.clear_history().map(|_| ()));
             self.report(self.import_store.clear_history().map(|_| ()));
         }
+        self.dismiss_suggestions();
         #[cfg(not(feature = "embedded-chromium"))]
         if let Some(manager) = self.context.website_data_manager() {
             manager.clear(
@@ -1372,6 +1475,7 @@ impl Browser {
             .map(|title| title.to_string())
             .filter(|title| !title.is_empty())
             .unwrap_or_else(|| url.clone());
+        let _ = self.recent_store.record_visit(&url, &name);
         let mut history = self.history.borrow_mut();
         if history.len() == 40 {
             history.remove(0);

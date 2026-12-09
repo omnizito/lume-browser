@@ -121,6 +121,22 @@ impl Store {
         Self(directory.join("imported-browser-data.json"))
     }
 
+    pub fn recent(directory: &Path) -> Self {
+        Self(directory.join("recent-history.json"))
+    }
+
+    pub fn record_visit(&self, url: &str, title: &str) -> Result<()> {
+        let visited = std::time::UNIX_EPOCH.elapsed()?.as_micros() as i64;
+        if let Some(entry) = Entry::new(url, title, "", visited) {
+            self.update(|saved| {
+                saved.history.retain(|previous| previous.url != entry.url);
+                saved.history.insert(0, entry);
+                saved.history.truncate(250);
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn load(&self) -> Result<Collections> {
         match File::open(&self.0) {
             Ok(file) => serde_json::from_reader(BufReader::new(file))

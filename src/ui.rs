@@ -5,6 +5,7 @@ mod menus;
 mod paint;
 mod popup;
 mod settings;
+mod suggestions;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
@@ -84,6 +85,8 @@ pub enum KeyCommand {
     Forward,
     Reload,
     Go,
+    NextSuggestion,
+    PreviousSuggestion,
     SaveShortcut,
     NextShortcutField,
     Settings,
@@ -107,6 +110,8 @@ pub enum Event {
     Open(String),
     Navigate(String),
     AddressFocus(bool),
+    AddressChanged,
+    PickSuggestion(usize),
     SettingsFocus,
     Resize,
     SettingsQuery,
@@ -225,6 +230,9 @@ struct App {
     settings_query: String,
     history: Vec<HistoryEntry>,
     import_store: Store,
+    recent_store: Store,
+    suggestion_sources: Option<crate::address_suggestions::Sources>,
+    suggestions: suggestions::Panel,
     imported: Collections,
     import_page: usize,
     import_sources: Vec<Source>,
@@ -293,6 +301,9 @@ impl App {
             page_corners: corners::Corners::new(window),
             edit_positions: Cell::new([[0; 4]; 4]),
             import_store: Store::new(&directory),
+            recent_store: Store::recent(&directory),
+            suggestion_sources: None,
+            suggestions: suggestions::Panel::new(window),
             imported: Collections::default(),
             import_page: 0,
             import_sources: Vec::new(),
@@ -331,6 +342,7 @@ impl App {
 
     fn resize(&self) {
         let layout = self.layout();
+        self.suggestions.place(layout.address);
         let settings = self.tabs[self.active].settings;
         let search_area = if settings {
             settings::View::new(self, layout.body).edit
@@ -680,6 +692,7 @@ impl App {
     }
 
     fn show_active(&mut self) {
+        self.dismiss_suggestions();
         self.update_address(true);
         self.update_window_title();
         self.resize();
@@ -903,8 +916,12 @@ impl App {
                 };
                 if !self.private && !page.state.loading.get() {
                     if let Some(last) = self.history.last_mut().filter(|last| last.url == tab.url) {
-                        last.name.clone_from(&tab.title);
+                        if last.name != tab.title {
+                            last.name.clone_from(&tab.title);
+                            let _ = self.recent_store.record_visit(&tab.url, &tab.title);
+                        }
                     } else {
+                        let _ = self.recent_store.record_visit(&tab.url, &tab.title);
                         self.history.push(HistoryEntry {
                             name: tab.title.clone(),
                             url: tab.url.clone(),
@@ -994,7 +1011,16 @@ impl App {
                     }
                 }
             }
-            KeyCommand::Go => self.submit(window_text(self.address))?,
+            KeyCommand::Go => {
+                if let Some(url) = self.suggestions.target(None) {
+                    self.load(&url)?;
+                } else {
+                    self.dismiss_suggestions();
+                    self.submit(window_text(self.address))?;
+                }
+            }
+            KeyCommand::NextSuggestion => self.suggestions.step(true),
+            KeyCommand::PreviousSuggestion => self.suggestions.step(false),
             KeyCommand::SaveShortcut => self.save_shortcut()?,
             KeyCommand::NextShortcutField => unsafe {
                 SetFocus(if GetFocus() == self.shortcut_name {
@@ -1004,6 +1030,10 @@ impl App {
                 });
             },
             KeyCommand::Escape => {
+                if self.suggestions.is_open() {
+                    self.dismiss_suggestions();
+                    return Ok(());
+                }
                 if self.fullscreen {
                     self.toggle_fullscreen();
                     return Ok(());
@@ -1024,6 +1054,37 @@ impl App {
             self.load(url.as_str())?;
         }
         Ok(())
+    }
+
+    fn dismiss_suggestions(&mut self) {
+        self.suggestions.close();
+        self.suggestion_sources = None;
+    }
+
+    fn suggest_address(&mut self) {
+        let input = window_text(self.address);
+        if unsafe { GetFocus() != self.address }
+            || input == self.active_address
+            || input.trim().is_empty()
+        {
+            self.suggestions.close();
+            return;
+        }
+        let sources = self.suggestion_sources.get_or_insert_with(|| {
+            if self.private {
+                crate::address_suggestions::Sources::default()
+            } else {
+                crate::address_suggestions::Sources::load(&self.import_store, &self.recent_store)
+            }
+        });
+        let shortcuts = if self.private {
+            &[][..]
+        } else {
+            &self.shortcuts.entries
+        };
+        let items = sources.suggest(&input, self.search.engine, shortcuts);
+        self.suggestions
+            .show(self.layout().address, &self.theme, items);
     }
 
     fn select_engine(&mut self, engine: SearchEngine) -> Result<()> {
@@ -1558,12 +1619,17 @@ impl App {
                     .map_err(|error| anyhow::anyhow!("Could not clear browsing data. {error}"))?;
                 self.history.clear();
                 if !self.private {
+                    self.recent_store.clear_history()?;
                     self.imported = self.import_store.clear_history()?;
                 }
+                self.dismiss_suggestions();
                 self.repaint();
                 Ok(())
             }
             Event::AddressFocus(focused) => {
+                if !focused {
+                    self.dismiss_suggestions();
+                }
                 self.start_search_focus_transition();
                 if (unsafe { GetFocus() == self.address }) == focused
                     && !self.tabs[self.active].is_blank()
@@ -1587,10 +1653,23 @@ impl App {
                 self.start_search_focus_transition();
                 Ok(())
             }
+            Event::AddressChanged => {
+                self.suggest_address();
+                Ok(())
+            }
+            Event::PickSuggestion(index) => {
+                if unsafe { GetFocus() == self.address }
+                    && let Some(url) = self.suggestions.target(Some(index))
+                {
+                    self.load(&url)?;
+                }
+                Ok(())
+            }
         }
     }
 
     fn click(&mut self, x: i32, y: i32) -> Result<()> {
+        self.dismiss_suggestions();
         let layout = self.layout();
         if layout.fullscreen {
             return Ok(());
@@ -1861,6 +1940,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             return 0;
         }
         if message == WM_COMMAND
+            && wp as u16 as usize == ADDRESS_EDIT
+            && (wp >> 16) as u16 == EN_CHANGE as u16
+        {
+            post(hwnd, Event::AddressChanged);
+            return 0;
+        }
+        if message == WM_COMMAND
             && wp as u16 as usize == SETTINGS_SEARCH_EDIT
             && (wp >> 16) as u16 == EN_CHANGE as u16
         {
@@ -1936,6 +2022,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     WM_SIZE => {
                         app.resize();
                         Ok(())
+                    }
+                    WM_MOVE => {
+                        app.suggestions.place(app.layout().address);
+                        return DefWindowProcW(hwnd, message, wp, lp);
+                    }
+                    WM_ACTIVATE if wp as u16 == WA_INACTIVE as u16 => {
+                        app.dismiss_suggestions();
+                        return DefWindowProcW(hwnd, message, wp, lp);
                     }
                     WM_ERASEBKGND => return 1,
                     WM_KEYDOWN => match app.content_key(wp as u16) {
@@ -2047,6 +2141,8 @@ unsafe extern "system" fn address_proc(
         }
         if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
             let command = match wp as u16 {
+                VK_DOWN if id == ADDRESS_EDIT => Some(KeyCommand::NextSuggestion),
+                VK_UP if id == ADDRESS_EDIT => Some(KeyCommand::PreviousSuggestion),
                 VK_RETURN => Some(match id {
                     ADDRESS_EDIT => KeyCommand::Go,
                     SETTINGS_SEARCH_EDIT => KeyCommand::SearchSettings,

@@ -39,6 +39,7 @@ On systems without FUSE, run `./Lume-x86_64.AppImage --appimage-extract-and-run`
 ## Browser features
 
 - **Search from the address bar.** Choose DuckDuckGo, Google, Brave Search, Bing, or Ecosia in Settings. DuckDuckGo is the default.
+- **Get address suggestions as you type.** Find recent pages, imported history, bookmarks, and shortcuts. Use the arrow keys and Enter, or click a result. Suggestions are generated locally.
 - **Import browser data.** In Settings, open **Import browser data** (under **Profiles** on Windows), pick a browser profile, and select what to import. Lume imports bookmarks and visited pages from Chromium browsers such as Helium, Chrome, Edge, and Brave, and from Firefox. It also imports Chromium's default search engine when Lume supports it. To use an exported bookmarks HTML file or a profile in a custom location, select that option in the browser list. Passwords are excluded.
 - **Block ads and trackers.** Brave's `adblock-rust` engine uses bundled EasyList and EasyPrivacy rules. The toolbar shows blocked request counts and lets you toggle protection by tab.
 - **Start browsing quickly.** Lume creates a web view when you first navigate in a tab.

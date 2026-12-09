@@ -1,4 +1,5 @@
 mod address;
+mod address_suggestions;
 #[cfg(any(windows, feature = "embedded-chromium"))]
 mod blocking;
 #[cfg(all(windows, not(feature = "embedded-chromium")))]
