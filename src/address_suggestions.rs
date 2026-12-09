@@ -25,6 +25,14 @@ pub struct Suggestion {
     pub kind: Kind,
 }
 
+impl Suggestion {
+    pub fn site_icon(&self) -> Option<std::rc::Rc<[u8]>> {
+        (self.kind != Kind::Search)
+            .then(|| crate::site_icons::for_url(&self.url))
+            .flatten()
+    }
+}
+
 pub fn has_matches(rows: &[Suggestion]) -> bool {
     rows.iter()
         .any(|row| !matches!(row.kind, Kind::Search | Kind::Address))
@@ -379,6 +387,7 @@ mod tests {
             url: url.into(),
             folder: String::new(),
             last_visit: 1,
+            visit_count: 0,
         };
         let sources = Sources {
             saved: Collections {

@@ -19,7 +19,7 @@ use crate::address_suggestions::{Kind, Suggestion};
 use super::{
     Event,
     glyph::{self, Glyph},
-    paint::{self, OMNIBOX_FOCUS, Theme, rect},
+    paint::{self, Theme, rect},
     post, wide,
 };
 
@@ -33,6 +33,7 @@ struct Rows {
     padding: i32,
     dpi: i32,
     font: HFONT,
+    surface: u32,
 }
 
 pub(super) struct Panel {
@@ -61,12 +62,20 @@ impl Panel {
         }
     }
 
+    #[cfg(feature = "embedded-chromium")]
+    pub fn invalidate(&self) {
+        if self.is_open() {
+            unsafe { InvalidateRect(self.window, null(), 0) };
+        }
+    }
+
     pub fn show(
         &mut self,
         anchor: RECT,
         theme: &Theme,
         items: Vec<Suggestion>,
         preview_first: bool,
+        surface: u32,
     ) {
         if items.is_empty() || anchor.right <= anchor.left {
             self.close();
@@ -112,6 +121,7 @@ impl Panel {
             padding: theme.s(4),
             dpi: theme.dpi,
             font: theme.search,
+            surface,
         };
         self.place(anchor);
     }
@@ -243,7 +253,7 @@ unsafe extern "system" fn panel_proc(
                     let dc = BeginPaint(window, &mut paint);
                     let mut bounds = RECT::default();
                     GetClientRect(window, &mut bounds);
-                    paint::fill(dc, bounds, OMNIBOX_FOCUS);
+                    paint::fill(dc, bounds, rows.surface);
                     let scale = |px| px * rows.dpi / 96;
                     let font = SelectObject(dc, rows.font);
                     SetBkMode(dc, TRANSPARENT as i32);
@@ -274,14 +284,14 @@ unsafe extern "system" fn panel_proc(
                             Kind::Bookmark => Glyph::Star,
                             Kind::OpenTab => Glyph::Tab,
                         };
-                        glyph::draw(
-                            dc,
-                            icon,
-                            scale(18),
-                            top + rows.height / 2,
-                            scale(15),
-                            0x00dedada,
-                        );
+                        let x = scale(18);
+                        let y = top + rows.height / 2;
+                        if !item
+                            .site_icon()
+                            .is_some_and(|png| paint::site_icon(dc, &png, x, y, scale(16)))
+                        {
+                            glyph::draw(dc, icon, x, y, scale(15), 0x00dedada);
+                        }
                         let right = bounds.right - scale(12);
                         let badge_width = if item.kind == Kind::OpenTab {
                             scale(105)

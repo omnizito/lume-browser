@@ -448,6 +448,7 @@ fn groups(app: &App) -> Vec<Group> {
             "About Lume",
             vec![
                 text("Lume", "Native Rust browser for Windows"),
+                text("Version", env!("CARGO_PKG_VERSION")),
                 text("Ad blocking", "adblock-rust, EasyList, and EasyPrivacy"),
             ],
         )],

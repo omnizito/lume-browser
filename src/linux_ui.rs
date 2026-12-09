@@ -30,6 +30,9 @@ use crate::{
     shortcuts::{Shortcut, Shortcuts},
 };
 
+#[path = "linux_customize.rs"]
+mod customize_view;
+
 fn data_path(name: &str) -> PathBuf {
     std::env::var_os(name)
         .filter(|path| !path.is_empty())
@@ -185,7 +188,11 @@ struct Browser {
     tabs: RefCell<Vec<Rc<Tab>>>,
     search: RefCell<SearchPreference>,
     preferences: RefCell<Preferences>,
+    wallpaper_color: Cell<Option<u32>>,
+    wallpaper_style: gtk::CssProvider,
     shortcuts: RefCell<Shortcuts>,
+    customization_open: Cell<bool>,
+    customization_scroll: Cell<f64>,
     import_store: Store,
     recent_store: Store,
     suggestion_sources: RefCell<Option<Sources>>,
@@ -198,6 +205,55 @@ struct Browser {
     data: PathBuf,
     private: bool,
     active_tab: RefCell<Option<Rc<Tab>>>,
+}
+
+fn site_pixbuf(png: &[u8]) -> Option<gtk::gdk_pixbuf::Pixbuf> {
+    let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from(png));
+    let image = gtk::gdk_pixbuf::Pixbuf::from_stream_at_scale(
+        &stream,
+        16,
+        16,
+        true,
+        gio::Cancellable::NONE,
+    )
+    .ok()?;
+    let (width, height) = (image.width(), image.height());
+    if (width, height) == (16, 16) {
+        return Some(image);
+    }
+    let square = gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, true, 8, 16, 16)?;
+    square.fill(0);
+    image.copy_area(
+        0,
+        0,
+        width,
+        height,
+        &square,
+        (16 - width) / 2,
+        (16 - height) / 2,
+    );
+    Some(square)
+}
+
+fn suggestion_glyph(icon: Glyph) -> Option<gtk::gdk_pixbuf::Pixbuf> {
+    thread_local! {
+        static ICONS: RefCell<std::collections::HashMap<Glyph, gtk::gdk_pixbuf::Pixbuf>> =
+            RefCell::default();
+    }
+    ICONS.with_borrow_mut(|icons| {
+        if let Some(pixbuf) = icons.get(&icon) {
+            return Some(pixbuf.clone());
+        }
+        let paths: Vec<_> = icon
+            .paths()
+            .iter()
+            .filter_map(|path| BezPath::from_svg(path).ok())
+            .collect();
+        let surface = icon_surface(&paths, 16, 1).ok()?;
+        let pixbuf = gdk::pixbuf_get_from_surface(&surface, 0, 0, 16, 16)?;
+        icons.insert(icon, pixbuf.clone());
+        Some(pixbuf)
+    })
 }
 
 impl Browser {
@@ -263,6 +319,11 @@ impl Browser {
         let forward = icon_control(Glyph::Forward, "go-next-symbolic", "Forward");
         let reload = icon_control(Glyph::Reload, "view-refresh-symbolic", "Reload");
         let address = gtk::Entry::new();
+        address.set_icon_from_pixbuf(
+            gtk::EntryIconPosition::Primary,
+            suggestion_glyph(Glyph::Find).as_ref(),
+        );
+        address.set_icon_activatable(gtk::EntryIconPosition::Primary, false);
         address.style_context().add_class("address");
         address.set_placeholder_text(Some("Search or enter an address"));
         let shield = control("Protection", "Toggle ad blocking for this tab");
@@ -304,17 +365,22 @@ impl Browser {
             tabs: RefCell::new(Vec::new()),
             search: RefCell::new(SearchPreference::load(data)),
             preferences: RefCell::new(Preferences::load(data)),
+            wallpaper_color: Cell::new(None),
+            wallpaper_style: gtk::CssProvider::new(),
             shortcuts: RefCell::new(Shortcuts::load(data)),
+            customization_open: Cell::new(false),
+            customization_scroll: Cell::new(0.0),
             import_store: Store::new(data),
             recent_store: Store::recent(data),
             suggestion_sources: RefCell::default(),
             suggestion_rows: gtk::ListStore::new(&[
-                String::static_type(),
+                gtk::gdk_pixbuf::Pixbuf::static_type(),
                 String::static_type(),
                 String::static_type(),
                 String::static_type(),
                 bool::static_type(),
                 String::static_type(),
+                bool::static_type(),
             ]),
             updating_address: Cell::new(false),
             address_edit_generation: Cell::new(0),
@@ -337,6 +403,7 @@ impl Browser {
             ("Bookmark this page", 5),
             ("Clear browsing data…", 6),
             ("Settings", 7),
+            ("About Lume", 11),
             ("Close tab", 8),
             ("Print…", 9),
             ("Full screen", 10),
@@ -367,6 +434,16 @@ impl Browser {
                     7 => this.open_settings(),
                     9 => this.print_page(),
                     10 => this.toggle_fullscreen(),
+                    11 => {
+                        let about = gtk::AboutDialog::builder()
+                            .transient_for(&this.window)
+                            .modal(true)
+                            .program_name("Lume")
+                            .version(env!("CARGO_PKG_VERSION"))
+                            .build();
+                        about.run();
+                        about.close();
+                    }
                     _ => this.close_current(),
                 }
             });
@@ -404,7 +481,44 @@ impl Browser {
             });
         }
         browser.apply_appearance();
+        if !private {
+            if let Some(screen) = gdk::Screen::default() {
+                gtk::StyleContext::add_provider_for_screen(
+                    &screen,
+                    &browser.wallpaper_style,
+                    gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+                );
+            }
+            let path = browser.preferences.borrow().wallpaper_path();
+            browser.use_wallpaper_color(crate::customize::wallpaper_color(&path, || {
+                let bytes = crate::customize::read_wallpaper(&path).ok()?;
+                customize_view::sample_wallpaper(&bytes).ok().flatten()
+            }));
+        }
         browser
+    }
+
+    fn use_wallpaper_color(&self, color: Option<u32>) {
+        self.wallpaper_color.set(color);
+        let css = color.map_or_else(String::new, |_| {
+            let tint = |base, strength| crate::customize::tint(base, color, strength);
+            let frame = tint(0x1e2020, 33);
+            let field = tint(0x303333, 26);
+            let focus = tint(0x3a3c3c, 26);
+            let tab = tint(0x343737, 32);
+            let hover = tint(0x3a3d3d, 29);
+            let outline = tint(0x464949, 29);
+            let panel = tint(0x202129, 22);
+            format!(".lume, .lume .toolbar, .lume .tabs, .lume .tabs > header, .lume .tabs tab {{ background-color: #{frame:06x}; }}
+                .lume .tabs tab:checked {{ background-color: #{tab:06x}; }}
+                .lume .tabs tab:hover, .lume .toolbar button:hover {{ background-color: #{hover:06x}; }}
+                .lume .address, .lume .toolbar button {{ background-color: #{field:06x}; border-color: #{outline:06x}; }}
+                .lume .address:focus {{ background-color: #{focus:06x}; border-color: #{outline:06x}; }}
+                .lume .address.suggestions-open:focus {{ border-color: #{focus:06x}; }}
+                window.popup treeview.view {{ background-color: #{focus:06x}; }}
+                .lume .customize-panel {{ background-color: #{panel:06x}; }}")
+        });
+        let _ = self.wallpaper_style.load_from_data(css.as_bytes());
     }
 
     fn connect_controls(self: &Rc<Self>, plus: &gtk::Button) {
@@ -459,6 +573,11 @@ impl Browser {
                 }
                 this.active_tab
                     .replace(this.tabs.borrow().get(index as usize).cloned());
+                if this.preferences.borrow().options.new_tab.most_visited
+                    && let Some(tab) = this.active_tab.borrow().as_ref()
+                {
+                    this.rebuild_home(tab);
+                }
                 this.update(index as usize, true);
             }
         });
@@ -468,6 +587,19 @@ impl Browser {
                 this.layout_toolbar(allocation.width());
             }
         });
+        if let Some(settings) = gtk::Settings::default() {
+            for property in ["gtk-theme-name", "gtk-application-prefer-dark-theme"] {
+                let browser = Rc::downgrade(self);
+                settings.connect_notify_local(Some(property), move |_, _| {
+                    if let Some(browser) = browser.upgrade()
+                        && browser.preferences.borrow().options.new_tab.mode
+                            == crate::customize::Mode::System
+                    {
+                        browser.rebuild_homes();
+                    }
+                });
+            }
+        }
         for (button, action) in [(&self.back, 0), (&self.forward, 1), (&self.reload, 2)] {
             let this = Rc::downgrade(self);
             button.connect_clicked(move |_| {
@@ -502,6 +634,16 @@ impl Browser {
             }
             if ctrl && shift && event.keyval() == key::Delete {
                 this.clear_data();
+                return glib::Propagation::Stop;
+            }
+            if event.keyval() == key::Escape
+                && this.customization_open.get()
+                && !this.address.has_focus()
+                && this
+                    .current()
+                    .is_some_and(|tab| !tab.settings && tab.view.get().is_none())
+            {
+                customize_view::change_panel(&this, false);
                 return glib::Propagation::Stop;
             }
             match (ctrl, event.keyval()) {
@@ -667,7 +809,7 @@ impl Browser {
         let icon = gtk::CellRendererPixbuf::new();
         icon.set_padding(5, 0);
         gtk::prelude::CellLayoutExt::pack_start(&completion, &icon, false);
-        gtk::prelude::CellLayoutExt::add_attribute(&completion, &icon, "icon-name", 0);
+        gtk::prelude::CellLayoutExt::add_attribute(&completion, &icon, "pixbuf", 0);
         gtk::prelude::CellLayoutExt::add_attribute(&completion, &icon, "cell-background", 5);
         let text = gtk::CellRendererText::new();
         text.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -744,6 +886,7 @@ impl Browser {
         let input = self.address.text();
         if !self.address.has_focus() || input.trim().is_empty() {
             self.inline_address.borrow_mut().update(&input, &[], false);
+            self.refresh_address_icon();
             self.address
                 .style_context()
                 .remove_class("suggestions-open");
@@ -785,6 +928,7 @@ impl Browser {
         self.inline_address
             .borrow_mut()
             .update(&input, &items, at_end);
+        self.refresh_address_icon();
         if !has_matches(&items) {
             self.address
                 .style_context()
@@ -803,23 +947,35 @@ impl Browser {
         }
         let preview_first = self.inline_address.borrow().completion.is_some();
         for (index, item) in items.into_iter().enumerate() {
-            let icon = match item.kind {
-                Kind::Search => "system-search-symbolic",
-                Kind::Address | Kind::Shortcut | Kind::StarterSite => "web-browser-symbolic",
-                Kind::History => "document-open-recent-symbolic",
-                Kind::Bookmark => "starred-symbolic",
-                Kind::OpenTab => "tab-new-symbolic",
-            };
+            let icon = item
+                .site_icon()
+                .and_then(|bytes| site_pixbuf(&bytes))
+                .or_else(|| {
+                    suggestion_glyph(match item.kind {
+                        Kind::Search => Glyph::Find,
+                        Kind::Address | Kind::Shortcut | Kind::StarterSite => Glyph::Globe,
+                        Kind::History => Glyph::History,
+                        Kind::Bookmark => Glyph::Star,
+                        Kind::OpenTab => Glyph::Tab,
+                    })
+                });
+            let allow_site_icon = item.kind != Kind::Search;
             let title = glib::markup_escape_text(&item.title);
             let detail = glib::markup_escape_text(&item.detail);
-            let markup = format!("{title}  <span foreground=\"#c0caff\">· {detail}</span>");
+            let markup = format!(
+                "<span foreground=\"#f0eff7\">{title}</span>  <span foreground=\"#c0caff\">· {detail}</span>"
+            );
             let switch = item.kind == Kind::OpenTab;
             let action = if switch { "Switch to tab" } else { "" };
-            let background = if index == 0 && preview_first {
-                "#454a50"
+            let base = if index == 0 && preview_first {
+                0x454a50
             } else {
-                "#3a3c3c"
+                0x3a3c3c
             };
+            let background = format!(
+                "#{:06x}",
+                crate::customize::tint(base, self.wallpaper_color.get(), 26)
+            );
             self.suggestion_rows.insert_with_values(
                 None,
                 &[
@@ -829,10 +985,47 @@ impl Browser {
                     (3, &item.url),
                     (4, &switch),
                     (5, &background),
+                    (6, &allow_site_icon),
                 ],
             );
         }
         self.address.style_context().add_class("suggestions-open");
+    }
+
+    fn refresh_address_icon(&self) {
+        let icon = self
+            .inline_address
+            .borrow()
+            .completion
+            .as_ref()
+            .and_then(|completion| crate::site_icons::for_url(&completion.source_url))
+            .and_then(|bytes| site_pixbuf(&bytes))
+            .or_else(|| suggestion_glyph(Glyph::Find));
+        self.address
+            .set_icon_from_pixbuf(gtk::EntryIconPosition::Primary, icon.as_ref());
+    }
+
+    #[cfg(feature = "embedded-chromium")]
+    fn refresh_suggestion_icons(&self) {
+        self.refresh_address_icon();
+        if let Some(row) = self.suggestion_rows.iter_first() {
+            loop {
+                if self
+                    .suggestion_rows
+                    .value(&row, 6)
+                    .get::<bool>()
+                    .unwrap_or(false)
+                    && let Ok(url) = self.suggestion_rows.value(&row, 3).get::<String>()
+                    && let Some(image) =
+                        crate::site_icons::for_url(&url).and_then(|bytes| site_pixbuf(&bytes))
+                {
+                    self.suggestion_rows.set(&row, &[(0, &image)]);
+                }
+                if !self.suggestion_rows.iter_next(&row) {
+                    break;
+                }
+            }
+        }
     }
 
     fn open_address_suggestion(self: &Rc<Self>, url: &str, switch: bool) {
@@ -884,6 +1077,7 @@ impl Browser {
             self.updating_address.set(false);
         }
         self.inline_address.replace(InlineEdit::default());
+        self.refresh_address_icon();
         self.suggestion_rows.clear();
         self.address
             .style_context()
@@ -1081,6 +1275,7 @@ impl Browser {
                         }
                         self.refresh(&tab);
                     }
+                    Event::SiteIconChanged => self.refresh_suggestion_icons(),
                     Event::Open(url) => {
                         self.add_tab(false);
                         self.navigate(&url);
@@ -1259,9 +1454,20 @@ impl Browser {
             }
         });
         panel.add(&search);
+        let appearance = self.preferences.borrow().options.new_tab.clone();
         let shortcuts = self.shortcuts.borrow();
+        let popular = if appearance.most_visited && shortcuts.visible && !self.private {
+            Shortcuts::most_visited(&self.recent_store)
+        } else {
+            Vec::new()
+        };
+        let entries = if appearance.most_visited {
+            &popular
+        } else {
+            &shortcuts.entries
+        };
         if shortcuts.visible && !self.private {
-            for entry in &shortcuts.entries {
+            for entry in entries {
                 let button = control(&entry.name, entry.url.as_str());
                 let this = Rc::downgrade(self);
                 let url = entry.url.clone();
@@ -1270,20 +1476,22 @@ impl Browser {
                         this.navigate(url.as_str());
                     }
                 });
-                let context = Rc::downgrade(self);
-                let url = entry.url.clone();
-                button.connect_button_press_event(move |_, event| {
-                    if event.button() == 3
-                        && let Some(this) = context.upgrade()
-                    {
-                        this.report(this.remove_shortcut(url.as_str()));
-                        return glib::Propagation::Stop;
-                    }
-                    glib::Propagation::Proceed
-                });
+                if !appearance.most_visited {
+                    let context = Rc::downgrade(self);
+                    let url = entry.url.clone();
+                    button.connect_button_press_event(move |_, event| {
+                        if event.button() == 3
+                            && let Some(this) = context.upgrade()
+                        {
+                            this.report(this.remove_shortcut(url.as_str()));
+                            return glib::Propagation::Stop;
+                        }
+                        glib::Propagation::Proceed
+                    });
+                }
                 panel.add(&button);
             }
-            if shortcuts.entries.len() < Shortcuts::LIMIT {
+            if !appearance.most_visited && entries.len() < Shortcuts::LIMIT {
                 let add = gtk::Button::with_label("Add shortcut");
                 let this = Rc::downgrade(self);
                 add.connect_clicked(move |_| {
@@ -1294,7 +1502,8 @@ impl Browser {
                 panel.add(&add);
             }
         }
-        tab.page.pack_start(&panel, true, true, 0);
+        drop(shortcuts);
+        customize_view::mount(self, tab, &panel, &title, &appearance);
     }
 
     fn settings_page(self: &Rc<Self>, tab: &Tab) {
@@ -1597,10 +1806,12 @@ impl Browser {
         }
     }
 
-    fn clear_data(&self) {
+    fn clear_data(self: &Rc<Self>) {
         if !self.confirm("Clear browsing history, cookies, site data, and cache?") {
             return;
         }
+        #[cfg(feature = "embedded-chromium")]
+        crate::site_icons::clear();
         self.history.borrow_mut().clear();
         for tab in self.tabs.borrow().iter() {
             tab.last_visit.borrow_mut().clear();
@@ -1610,6 +1821,7 @@ impl Browser {
             self.report(self.import_store.clear_history().map(|_| ()));
         }
         self.dismiss_suggestions();
+        self.rebuild_homes();
         #[cfg(not(feature = "embedded-chromium"))]
         if let Some(manager) = self.context.website_data_manager() {
             manager.clear(
@@ -1654,6 +1866,7 @@ impl Browser {
             url,
             folder: String::new(),
             last_visit: 0,
+            visit_count: 0,
         });
     }
 
@@ -1756,19 +1969,24 @@ impl Browser {
 
     fn save_shortcuts(self: &Rc<Self>, visible: bool, entries: Vec<Shortcut>) -> Result<()> {
         self.shortcuts.borrow_mut().update(visible, entries)?;
-        for tab in self
-            .tabs
-            .borrow()
-            .iter()
-            .filter(|tab| !tab.settings && tab.view.get().is_none())
-        {
+        self.rebuild_homes();
+        Ok(())
+    }
+
+    fn rebuild_home(self: &Rc<Self>, tab: &Tab) {
+        if !tab.settings && tab.view.get().is_none() {
             for child in tab.page.children() {
                 tab.page.remove(&child);
             }
             self.home_page(tab);
             tab.page.show_all();
         }
-        Ok(())
+    }
+
+    fn rebuild_homes(self: &Rc<Self>) {
+        for tab in self.tabs.borrow().iter() {
+            self.rebuild_home(tab);
+        }
     }
 
     fn bookmark_page(self: &Rc<Self>) -> Result<()> {

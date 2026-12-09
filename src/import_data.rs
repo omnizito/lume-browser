@@ -78,9 +78,15 @@ pub struct Entry {
     pub folder: String,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub last_visit: i64,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub visit_count: u32,
 }
 
 fn is_zero(value: &i64) -> bool {
+    *value == 0
+}
+
+fn is_zero_u32(value: &u32) -> bool {
     *value == 0
 }
 
@@ -96,6 +102,7 @@ impl Entry {
             url,
             folder: folder.to_owned(),
             last_visit,
+            visit_count: 0,
         })
     }
 
@@ -127,13 +134,28 @@ impl Store {
 
     pub fn record_visit(&self, url: &str, title: &str) -> Result<()> {
         let visited = std::time::UNIX_EPOCH.elapsed()?.as_micros() as i64;
-        if let Some(entry) = Entry::new(url, title, "", visited) {
+        if let Some(mut entry) = Entry::new(url, title, "", visited) {
             self.update(|saved| {
+                entry.visit_count = saved
+                    .history
+                    .iter()
+                    .find(|previous| previous.url == entry.url)
+                    .map_or(1, |previous| previous.visit_count.max(1).saturating_add(1));
                 saved.history.retain(|previous| previous.url != entry.url);
                 saved.history.insert(0, entry);
                 saved.history.truncate(250);
             })?;
         }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub fn rename_visit(&self, url: &str, title: &str) -> Result<()> {
+        self.update(|saved| {
+            if let Some(entry) = saved.history.iter_mut().find(|entry| entry.url == url) {
+                entry.name = title.into();
+            }
+        })?;
         Ok(())
     }
 

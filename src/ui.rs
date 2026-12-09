@@ -1,5 +1,6 @@
 mod branding;
 mod corners;
+mod customize_panel;
 mod glyph;
 mod menus;
 mod paint;
@@ -230,6 +231,11 @@ struct App {
     search: SearchPreference,
     preferences: Preferences,
     shortcuts: Shortcuts,
+    popular_shortcuts: Vec<Shortcut>,
+    customization_open: bool,
+    customization_scroll: i32,
+    customization_focus: Option<usize>,
+    wallpaper: Option<paint::Raster>,
     editing_shortcut: bool,
     settings_section: SettingsSection,
     settings_scroll: i32,
@@ -280,6 +286,26 @@ impl App {
         let settings_search =
             create_edit(window, SETTINGS_SEARCH_EDIT, theme.tab, "Search settings")?;
         let preferences = Preferences::load(&directory);
+        let private = std::env::args().skip(1).any(|arg| arg == "--private");
+        let recent_store = Store::recent(&directory);
+        let popular_shortcuts = if !private && preferences.options.new_tab.most_visited {
+            Shortcuts::most_visited(&recent_store)
+        } else {
+            Vec::new()
+        };
+        let wallpaper = if private {
+            None
+        } else {
+            crate::customize::read_wallpaper(&preferences.wallpaper_path())
+                .ok()
+                .and_then(|bytes| paint::Raster::from_bytes(&bytes))
+        };
+        if let Some(image) = &wallpaper {
+            let color = crate::customize::wallpaper_color(&preferences.wallpaper_path(), || {
+                image.dominant_color()
+            });
+            paint::set_wallpaper_color(window, color);
+        }
         let mut tab = Tab::new(1);
         tab.protection = preferences.options.enabled(Switch::Blocking);
         Ok(Self {
@@ -300,6 +326,11 @@ impl App {
             search: SearchPreference::load(&directory),
             preferences,
             shortcuts: Shortcuts::load(&directory),
+            popular_shortcuts,
+            customization_open: false,
+            customization_scroll: 0,
+            customization_focus: None,
+            wallpaper,
             editing_shortcut: false,
             settings_section: SettingsSection::Appearance,
             settings_scroll: 0,
@@ -309,7 +340,7 @@ impl App {
             page_corners: corners::Corners::new(window),
             edit_positions: Cell::new([[0; 4]; 4]),
             import_store: Store::new(&directory),
-            recent_store: Store::recent(&directory),
+            recent_store,
             suggestion_sources: None,
             inline_address: crate::address_suggestions::InlineEdit::default(),
             suggestions: suggestions::Panel::new(window),
@@ -320,7 +351,7 @@ impl App {
             import_selection: Selection::default(),
             data_clear_pending: false,
             data_clear_page: None,
-            private: std::env::args().skip(1).any(|arg| arg == "--private"),
+            private,
             fullscreen: false,
             restore_after_fullscreen: false,
             #[cfg(not(feature = "embedded-chromium"))]
@@ -338,15 +369,33 @@ impl App {
             self.theme.dpi,
             self.tabs.len(),
             self.active,
-            if self.shortcuts.visible {
-                let count = self.shortcuts.entries.len();
-                count + usize::from(count < Shortcuts::LIMIT)
+            if self.shortcuts.visible && !self.private {
+                let count = self.home_shortcuts().len();
+                count
+                    + usize::from(
+                        !self.preferences.options.new_tab.most_visited && count < Shortcuts::LIMIT,
+                    )
             } else {
                 0
             },
             &self.preferences.options,
             self.fullscreen && self.tabs[self.active].page.is_some(),
+            self.customization_open && self.tabs[self.active].is_blank() && !self.private,
         )
+    }
+
+    fn home_shortcuts(&self) -> &[Shortcut] {
+        if self.preferences.options.new_tab.most_visited {
+            &self.popular_shortcuts
+        } else {
+            &self.shortcuts.entries
+        }
+    }
+
+    fn refresh_popular_shortcuts(&mut self) {
+        if !self.private && self.preferences.options.new_tab.most_visited {
+            self.popular_shortcuts = Shortcuts::most_visited(&self.recent_store);
+        }
     }
 
     fn resize(&self) {
@@ -890,6 +939,10 @@ impl App {
             for item in items {
                 match item {
                     Event::Changed => self.refresh(id),
+                    Event::SiteIconChanged => {
+                        self.suggestions.invalidate();
+                        unsafe { InvalidateRect(self.window, &self.layout().address, 0) };
+                    }
                     Event::Open(url) => self.event(self::Event::Open(url))?,
                     Event::Shortcut { key, modifiers } if id == active => {
                         if let Some(command) = key_command(
@@ -909,6 +962,7 @@ impl App {
     }
 
     fn refresh(&mut self, id: u64) {
+        let mut recorded_visit = false;
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
             && let Some(page) = &tab.page
         {
@@ -925,10 +979,11 @@ impl App {
                     if let Some(last) = self.history.last_mut().filter(|last| last.url == tab.url) {
                         if last.name != tab.title {
                             last.name.clone_from(&tab.title);
-                            let _ = self.recent_store.record_visit(&tab.url, &tab.title);
+                            let _ = self.recent_store.rename_visit(&tab.url, &tab.title);
                         }
                     } else {
-                        let _ = self.recent_store.record_visit(&tab.url, &tab.title);
+                        recorded_visit =
+                            self.recent_store.record_visit(&tab.url, &tab.title).is_ok();
                         self.history.push(HistoryEntry {
                             name: tab.title.clone(),
                             url: tab.url.clone(),
@@ -939,6 +994,9 @@ impl App {
                     }
                 }
             }
+        }
+        if recorded_visit {
+            self.refresh_popular_shortcuts();
         }
         self.update_address(false);
         self.update_window_title();
@@ -1155,16 +1213,14 @@ impl App {
             });
         }
         let anchor = self.layout().address;
-        let was_open = self.suggestions.is_open();
         self.suggestions.show(
             anchor,
             &self.theme,
             items,
             self.inline_address.completion.is_some(),
+            paint::address_surface(self.window, true),
         );
-        if self.suggestions.is_open() != was_open {
-            unsafe { InvalidateRect(self.window, &anchor, 0) };
-        }
+        unsafe { InvalidateRect(self.window, &anchor, 0) };
     }
 
     fn open_address_suggestion(&mut self, kind: SuggestionKind, url: &str) -> Result<()> {
@@ -1189,6 +1245,30 @@ impl App {
     }
 
     fn content_key(&mut self, key: u16) -> Result<bool> {
+        let area = self.layout().customization;
+        if area.right > area.left && !self.editing_shortcut {
+            let panel = customize_panel::Panel::new(self, area);
+            match key {
+                VK_ESCAPE => self.change_customization(false),
+                VK_TAB | VK_UP | VK_DOWN => {
+                    let reverse = key == VK_UP
+                        || (key == VK_TAB && unsafe { GetKeyState(VK_SHIFT as i32) } < 0);
+                    let (index, scroll) = panel.step(self.customization_focus, reverse);
+                    self.customization_focus = Some(index);
+                    self.customization_scroll = scroll;
+                    self.repaint();
+                }
+                VK_SPACE | VK_RETURN => {
+                    if let Some((action, anchor)) =
+                        panel.focused(self.customization_focus.unwrap_or(0))
+                    {
+                        self.customize(action, anchor)?;
+                    }
+                }
+                _ => return Ok(false),
+            }
+            return Ok(true);
+        }
         if key == VK_TAB {
             self.focus_address();
             return Ok(true);
@@ -1233,16 +1313,23 @@ impl App {
     }
 
     fn scroll_settings(&mut self, packed: LPARAM, delta: i32) {
-        if !self.tabs[self.active].settings {
-            return;
-        }
-        let view = settings::View::new(self, self.layout().body);
+        let layout = self.layout();
         let mut point = POINT {
             x: packed as i16 as i32,
             y: (packed >> 16) as i16 as i32,
         };
         unsafe { ScreenToClient(self.window, &mut point) };
         let step = delta * self.theme.s(105) / 120;
+        if paint::inside(layout.customization, point.x, point.y) {
+            let panel = customize_panel::Panel::new(self, layout.customization);
+            self.customization_scroll = (panel.scroll - step).clamp(0, panel.max_scroll);
+            self.repaint();
+            return;
+        }
+        if !self.tabs[self.active].settings {
+            return;
+        }
+        let view = settings::View::new(self, layout.body);
         if view.nav_contains(point.x, point.y) {
             self.settings_nav_scroll = (self.settings_nav_scroll.min(view.max_nav_scroll) - step)
                 .clamp(0, view.max_nav_scroll);
@@ -1406,9 +1493,16 @@ impl App {
     }
 
     fn choose_bookmarks_file(&self) -> Result<Option<PathBuf>> {
+        self.choose_file(
+            "Select a bookmarks file",
+            "Bookmarks HTML files\0*.html;*.htm\0",
+        )
+    }
+
+    fn choose_file(&self, title: &str, filter: &str) -> Result<Option<PathBuf>> {
         let mut path = vec![0; 32768];
-        let filter = wide("Bookmarks HTML files\0*.html;*.htm\0");
-        let title = wide("Select a bookmarks file");
+        let filter = wide(filter);
+        let title = wide(title);
         let mut picker = OPENFILENAMEW {
             lStructSize: size_of::<OPENFILENAMEW>() as u32,
             hwndOwner: self.window,
@@ -1422,10 +1516,7 @@ impl App {
         };
         if unsafe { GetOpenFileNameW(&mut picker) } == 0 {
             let error = unsafe { CommDlgExtendedError() };
-            ensure!(
-                error == 0,
-                "Could not open the bookmarks file picker ({error})"
-            );
+            ensure!(error == 0, "Could not open the file picker ({error})");
             return Ok(None);
         }
         let end = path
@@ -1517,6 +1608,8 @@ impl App {
         if !self.confirm(question) {
             return Ok(());
         }
+        #[cfg(feature = "embedded-chromium")]
+        crate::site_icons::clear();
         if let Some(page) = self.tabs.iter().find_map(|tab| tab.page.as_ref()) {
             page.clear_browsing_data(self.window)?;
         } else {
@@ -1605,8 +1698,85 @@ impl App {
         Ok(())
     }
 
+    fn change_customization(&mut self, open: bool) {
+        self.customization_open = open;
+        self.customization_scroll = 0;
+        self.customization_focus = open.then_some(0);
+        if open {
+            self.dismiss_suggestions();
+            self.refresh_popular_shortcuts();
+            unsafe { SetFocus(self.window) };
+        } else {
+            self.focus_content();
+        }
+        self.repaint();
+    }
+
+    fn customize(&mut self, action: customize_panel::Action, anchor: RECT) -> Result<()> {
+        use customize_panel::Action;
+        let mut options = self.preferences.options.clone();
+        match action {
+            Action::Close => {
+                self.change_customization(false);
+                return Ok(());
+            }
+            Action::Mode(mode) => options.new_tab.mode = mode,
+            Action::Color(color) => options.new_tab.color = color,
+            Action::MostVisited(enabled) => options.new_tab.most_visited = enabled,
+            Action::Wallpaper => {
+                if let Some(source) =
+                    self.choose_file("Choose new tab wallpaper", "Images\0*.png;*.jpg;*.jpeg\0")?
+                {
+                    let bytes = crate::customize::read_wallpaper(&source)?;
+                    let image = paint::Raster::from_bytes(&bytes).context(
+                        "Choose a PNG or JPEG up to 8192 pixels per side and 32 megapixels.",
+                    )?;
+                    let path = self.preferences.wallpaper_path();
+                    crate::customize::save_wallpaper(&path, &bytes)?;
+                    paint::set_wallpaper_color(
+                        self.window,
+                        crate::customize::wallpaper_color(&path, || image.dominant_color()),
+                    );
+                    self.wallpaper = Some(image);
+                    unsafe { InvalidateRect(self.address, null(), 1) };
+                }
+                self.repaint();
+                return Ok(());
+            }
+            Action::RemoveWallpaper => {
+                crate::customize::remove_wallpaper(&self.preferences.wallpaper_path())?;
+                self.wallpaper = None;
+                paint::set_wallpaper_color(self.window, None);
+                unsafe { InvalidateRect(self.address, null(), 1) };
+                self.customization_focus = None;
+                self.repaint();
+                return Ok(());
+            }
+            Action::Layout => {
+                let labels = BrowserLayout::ALL.map(|layout| layout.name().to_owned());
+                if let Some(index) = popup::choose(self.window, anchor, &labels) {
+                    self.settings_action(
+                        settings::Action::Layout(BrowserLayout::ALL[index]),
+                        anchor,
+                    )?;
+                }
+                return Ok(());
+            }
+            Action::Toggle(switch) => {
+                return self.settings_action(settings::Action::Toggle(switch), anchor);
+            }
+        }
+        self.preferences.save(options)?;
+        self.refresh_popular_shortcuts();
+        self.repaint();
+        Ok(())
+    }
+
     fn remove_shortcut(&mut self, x: i32, y: i32) -> Result<()> {
-        if !self.tabs[self.active].is_blank() || self.editing_shortcut {
+        if !self.tabs[self.active].is_blank()
+            || self.editing_shortcut
+            || self.preferences.options.new_tab.most_visited
+        {
             return Ok(());
         }
         if let Some((index, area)) = self
@@ -1715,6 +1885,7 @@ impl App {
                     self.recent_store.clear_history()?;
                     self.imported = self.import_store.clear_history()?;
                 }
+                self.popular_shortcuts.clear();
                 self.dismiss_suggestions();
                 self.repaint();
                 Ok(())
@@ -1828,15 +1999,22 @@ impl App {
                     self.resize();
                     self.focus_content();
                 }
-            } else if paint::inside(layout.customize, x, y) {
-                self.settings_section = SettingsSection::Appearance;
-                self.open_settings_tab();
+            } else if !self.private && paint::inside(layout.customize, x, y) {
+                self.change_customization(!self.customization_open);
+            } else if paint::inside(layout.customization, x, y) {
+                if let Some((index, action, anchor)) =
+                    customize_panel::Panel::new(self, layout.customization).click(x, y)
+                {
+                    self.customization_focus = Some(index);
+                    unsafe { SetFocus(self.window) };
+                    self.customize(action, anchor)?;
+                }
             } else if let Some(index) = layout
                 .shortcuts
                 .into_iter()
                 .position(|area| paint::inside(area, x, y))
             {
-                if let Some(link) = self.shortcuts.entries.get(index) {
+                if let Some(link) = self.home_shortcuts().get(index) {
                     let url = link.url.clone();
                     return self.load(url.as_str());
                 }
@@ -2084,7 +2262,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 // Edit controls also request their color synchronously during MoveWindow and SetFocus.
                 return paint::edit_color(
                     wp as HDC,
+                    hwnd,
                     id == SETTINGS_SEARCH_EDIT,
+                    id == ADDRESS_EDIT,
                     id == ADDRESS_EDIT && GetFocus() == control,
                 ) as isize;
             }
@@ -2148,6 +2328,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                         return DefWindowProcW(hwnd, message, wp, lp);
                     }
                     WM_ERASEBKGND => return 1,
+                    WM_SETTINGCHANGE => {
+                        app.repaint();
+                        return DefWindowProcW(hwnd, message, wp, lp);
+                    }
                     WM_KEYDOWN => match app.content_key(wp as u16) {
                         Ok(false) => return DefWindowProcW(hwnd, message, wp, lp),
                         Ok(true) => Ok(()),
@@ -2168,6 +2352,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                         Ok(())
                     }
                     WM_CLOSE => {
+                        paint::set_wallpaper_color(hwnd, None);
                         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                         app.tabs.clear();
                         app.data_clear_page = None;
@@ -2249,7 +2434,9 @@ unsafe extern "system" fn address_proc(
             let dc = wp as HDC;
             let brush = paint::edit_color(
                 dc,
+                parent,
                 id == SETTINGS_SEARCH_EDIT,
+                id == ADDRESS_EDIT,
                 id == ADDRESS_EDIT && GetFocus() == hwnd,
             );
             FillRect(dc, &bounds, brush);

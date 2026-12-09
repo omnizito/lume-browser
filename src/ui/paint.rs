@@ -10,7 +10,10 @@ use windows_sys::Win32::{
     UI::{
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::GetFocus,
-        WindowsAndMessaging::{DI_NORMAL, DrawIconEx, GetClientRect, HICON, IsZoomed},
+        Shell::SHCreateMemStream,
+        WindowsAndMessaging::{
+            DI_NORMAL, DrawIconEx, GetClientRect, GetPropW, HICON, IsZoomed, RemovePropW, SetPropW,
+        },
     },
 };
 
@@ -29,6 +32,184 @@ const fn rgb(r: u32, g: u32, b: u32) -> u32 {
     r | g << 8 | b << 16
 }
 
+pub(super) fn from_rgb(color: u32) -> u32 {
+    rgb(color >> 16, (color >> 8) & 255, color & 255)
+}
+
+const WALLPAPER_COLOR: windows_sys::core::PCWSTR = windows_sys::w!("LumeWallpaperColor");
+
+pub(super) fn set_wallpaper_color(window: HWND, color: Option<u32>) {
+    unsafe {
+        if let Some(color) = color {
+            SetPropW(window, WALLPAPER_COLOR, (color as usize + 1) as _);
+        } else {
+            RemovePropW(window, WALLPAPER_COLOR);
+        }
+    }
+}
+
+pub(super) fn wallpaper_color(window: HWND) -> Option<u32> {
+    (unsafe { GetPropW(window, WALLPAPER_COLOR) } as usize)
+        .checked_sub(1)
+        .map(|color| color as u32)
+}
+
+pub(super) fn chrome_tint(base: u32, color: Option<u32>, strength: u32) -> u32 {
+    from_rgb(crate::customize::tint(from_rgb(base), color, strength))
+}
+
+pub(super) fn address_surface(window: HWND, focused: bool) -> u32 {
+    chrome_tint(
+        if focused { OMNIBOX_FOCUS } else { OMNIBOX },
+        wallpaper_color(window),
+        26,
+    )
+}
+
+pub(super) struct Raster {
+    stream: *mut std::ffi::c_void,
+    image: *mut GpImage,
+    width: i32,
+    height: i32,
+}
+
+impl Raster {
+    pub fn dominant_color(&self) -> Option<u32> {
+        let size = crate::customize::WALLPAPER_SAMPLE;
+        unsafe {
+            let mut image = std::ptr::null_mut();
+            if GdipGetImageThumbnail(
+                self.image,
+                size as u32,
+                size as u32,
+                &mut image,
+                0,
+                std::ptr::null_mut(),
+            ) != Ok
+            {
+                return None;
+            }
+            let color = crate::customize::dominant_color((0..size).flat_map(|y| {
+                (0..size).filter_map(move |x| {
+                    let mut argb = 0u32;
+                    if GdipBitmapGetPixel(image.cast(), x, y, &mut argb) != Ok {
+                        return None;
+                    }
+                    let [a, r, g, b] = argb.to_be_bytes();
+                    Some([r, g, b, a])
+                })
+            }));
+            GdipDisposeImage(image);
+            color
+        }
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if !glyph::renderer_ready() {
+            return None;
+        }
+        unsafe {
+            let stream = SHCreateMemStream(bytes.as_ptr(), u32::try_from(bytes.len()).ok()?);
+            if stream.is_null() {
+                return None;
+            }
+            let mut raster = Self {
+                stream,
+                image: std::ptr::null_mut(),
+                width: 0,
+                height: 0,
+            };
+            let mut width = 0;
+            let mut height = 0;
+            if GdipLoadImageFromStream(stream, &mut raster.image) != Ok
+                || GdipGetImageWidth(raster.image, &mut width) != Ok
+                || GdipGetImageHeight(raster.image, &mut height) != Ok
+                || !(1..=8192).contains(&width)
+                || !(1..=8192).contains(&height)
+                || width * height > 32_000_000
+            {
+                return None;
+            }
+            raster.width = width as i32;
+            raster.height = height as i32;
+            Some(raster)
+        }
+    }
+
+    fn draw(&self, dc: HDC, x: i32, y: i32, width: i32, height: i32) -> bool {
+        unsafe {
+            let mut graphics = std::ptr::null_mut();
+            if GdipCreateFromHDC(dc, &mut graphics) != Ok {
+                return false;
+            }
+            GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
+            let drawn = GdipDrawImageRectI(graphics, self.image, x, y, width, height) == Ok;
+            GdipDeleteGraphics(graphics);
+            drawn
+        }
+    }
+
+    fn cover(&self, dc: HDC, area: RECT, radius: i32) {
+        let w = area.right - area.left;
+        let h = area.bottom - area.top;
+        if w <= 2 || h <= 2 {
+            return;
+        }
+        let scale =
+            (f64::from(w) / f64::from(self.width)).max(f64::from(h) / f64::from(self.height));
+        let iw = (f64::from(self.width) * scale).ceil() as i32;
+        let ih = (f64::from(self.height) * scale).ceil() as i32;
+        unsafe {
+            let saved = SaveDC(dc);
+            if saved == 0 {
+                return;
+            }
+            let region = CreateRoundRectRgn(
+                area.left,
+                area.top,
+                area.right,
+                area.bottom,
+                radius * 2,
+                radius * 2,
+            );
+            if !region.is_null() {
+                ExtSelectClipRgn(dc, region, RGN_AND);
+                self.draw(
+                    dc,
+                    area.left + (w - iw) / 2,
+                    area.top + (h - ih) / 2,
+                    iw,
+                    ih,
+                );
+                DeleteObject(region);
+            }
+            RestoreDC(dc, saved);
+        }
+    }
+}
+
+impl Drop for Raster {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.image.is_null() {
+                GdipDisposeImage(self.image);
+            }
+            let vtable = *self
+                .stream
+                .cast::<*const windows_sys::core::IUnknown_Vtbl>();
+            ((*vtable).Release)(self.stream);
+        }
+    }
+}
+
+pub(super) fn site_icon(dc: HDC, png: &[u8], x: i32, y: i32, size: i32) -> bool {
+    Raster::from_bytes(png).is_some_and(|image| {
+        let longest = image.width.max(image.height);
+        let w = (size * image.width / longest).max(1);
+        let h = (size * image.height / longest).max(1);
+        image.draw(dc, x - w / 2, y - h / 2, w, h)
+    })
+}
 pub(super) fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
     RECT {
         left,
@@ -78,6 +259,8 @@ pub(super) struct Layout {
     pub tabs: Vec<TabLayout>,
     pub add: RECT,
     pub customize: RECT,
+    pub home: RECT,
+    pub customization: RECT,
     pub shortcuts: Vec<RECT>,
     pub fullscreen: bool,
     pub dialog: RECT,
@@ -115,6 +298,7 @@ impl Layout {
         shortcut_count: usize,
         options: &Options,
         fullscreen: bool,
+        customization_open: bool,
     ) -> Self {
         let s = |value| value * dpi / 96;
         let mut client = RECT::default();
@@ -204,8 +388,16 @@ impl Layout {
                 h - margin,
             )
         };
-        let (cx, cy) = center(body);
-        let per_row = ((body.right - body.left - s(32)) / s(88)).clamp(1, 8) as usize;
+        let mut home = body;
+        let customization = if customization_open {
+            let width = ((body.right - body.left) * 2 / 3).min(s(318));
+            home.right -= width + s(8);
+            rect(home.right + s(8), body.top, body.right, body.bottom)
+        } else {
+            RECT::default()
+        };
+        let (cx, cy) = center(home);
+        let per_row = ((home.right - home.left - s(16)) / s(88)).clamp(1, 8) as usize;
         let rows = shortcut_count.div_ceil(per_row);
         let shortcuts = (0..shortcut_count)
             .map(|i| {
@@ -228,11 +420,14 @@ impl Layout {
             address_start = (w / 2 - width / 2).clamp(address_start, address_end - width);
             address_end = address_start + width;
         }
+        let (dx, dy) = center(body);
         let dialog_half = ((body.right - body.left - s(24)) / 2).clamp(0, s(200));
-        let dialog = rect(cx - dialog_half, cy - s(111), cx + dialog_half, cy + s(111));
+        let dialog = rect(dx - dialog_half, dy - s(111), dx + dialog_half, dy + s(111));
         Self {
             client,
             body,
+            home,
+            customization,
             content: inset(body, 1),
             caption,
             tabs,
@@ -289,10 +484,10 @@ impl Layout {
             ),
             add: rect(add_x, add_y, add_x + s(24), add_y + s(28)),
             customize: rect(
-                body.right - s(49),
-                body.bottom - s(49),
-                body.right - s(17),
-                body.bottom - s(17),
+                home.right - s(49),
+                home.bottom - s(49),
+                home.right - s(17),
+                home.bottom - s(17),
             ),
             dialog_name: rect(
                 dialog.left + s(34),
@@ -330,7 +525,7 @@ pub(super) struct Theme {
     search_line_height: i32,
     pub(super) tab: HFONT,
     tab_line_height: i32,
-    heading: HFONT,
+    pub(super) heading: HFONT,
     pub(super) settings_title: HFONT,
     pub(super) bold: HFONT,
 }
@@ -351,7 +546,22 @@ impl Drop for EditBrushes {
     }
 }
 
-pub(super) fn edit_color(dc: HDC, settings_field: bool, address_focused: bool) -> HBRUSH {
+pub(super) fn edit_color(
+    dc: HDC,
+    window: HWND,
+    settings_field: bool,
+    address: bool,
+    address_focused: bool,
+) -> HBRUSH {
+    if address && wallpaper_color(window).is_some() {
+        let color = address_surface(window, address_focused);
+        unsafe {
+            SetTextColor(dc, TEXT);
+            SetBkColor(dc, color);
+            SetDCBrushColor(dc, color);
+            return GetStockObject(DC_BRUSH).cast();
+        }
+    }
     let (brush, color) = if settings_field {
         (2, settings::SEARCH_FIELD)
     } else if address_focused {
@@ -426,6 +636,7 @@ impl Theme {
                     self.draw(dc, app, &layout, tab);
                 } else {
                     let old = SelectObject(buffer, bitmap);
+                    IntersectClipRect(buffer, dirty.left, dirty.top, dirty.right, dirty.bottom);
                     self.draw(buffer, app, &layout, tab);
                     BitBlt(
                         dc, dirty.left, dirty.top, w, h, buffer, dirty.left, dirty.top, SRCCOPY,
@@ -445,18 +656,22 @@ impl Theme {
 
     fn draw(&self, dc: HDC, app: &App, layout: &Layout, tab: &Tab) {
         let s = |value| self.s(value);
-        fill(dc, layout.client, FRAME);
-        smooth_frame(
-            dc,
-            layout.body,
-            self.frame_radius(app, layout),
-            if tab.settings {
-                settings::BACKGROUND
-            } else {
-                PANEL
-            },
-            LINE,
-        );
+        let color = wallpaper_color(app.window);
+        let frame = chrome_tint(FRAME, color, 33);
+        fill(dc, layout.client, frame);
+        if !tab.is_blank() {
+            smooth_frame(
+                dc,
+                layout.body,
+                self.frame_radius(app, layout),
+                if tab.settings {
+                    settings::BACKGROUND
+                } else {
+                    PANEL
+                },
+                LINE,
+            );
+        }
         if layout.fullscreen {
             return;
         }
@@ -475,18 +690,18 @@ impl Theme {
                     rounded(dc, item.area, s(18), shade, shade);
                 }
                 let surface = blend(
-                    FRAME,
+                    frame,
                     if active && hovered {
-                        rgb(62, 65, 66)
+                        chrome_tint(rgb(62, 65, 66), color, 29)
                     } else {
-                        OMNIBOX
+                        chrome_tint(OMNIBOX, color, 32)
                     },
                     opacity,
                 );
                 rounded(dc, face, s(18), surface, surface);
                 surface
             } else {
-                FRAME
+                frame
             };
             let x = item.area.left + s(14);
             let rise = (s(3) * i32::from(255 - opacity) + 127) / 255;
@@ -525,7 +740,12 @@ impl Theme {
         if tab.settings {
             settings::View::new(app, layout.body).draw(dc, app);
         } else if tab.is_blank() {
-            self.new_tab(dc, app, layout);
+            if unsafe { RectVisible(dc, &layout.home) } != 0 {
+                self.new_tab(dc, app, layout);
+            }
+            if unsafe { RectVisible(dc, &layout.customization) } != 0 {
+                super::customize_panel::Panel::new(app, layout.customization).draw(dc, app);
+            }
             if app.editing_shortcut {
                 self.shortcut_dialog(dc, layout);
             }
@@ -544,6 +764,7 @@ impl Theme {
     }
 
     fn window_controls(&self, dc: HDC, app: &App, layout: &Layout) {
+        let frame = chrome_tint(FRAME, wallpaper_color(app.window), 33);
         for (index, (&area, &opacity)) in
             layout.caption.iter().zip(&app.caption_opacity).enumerate()
         {
@@ -555,7 +776,7 @@ impl Theme {
             } else {
                 rgb(55, 57, 57)
             };
-            fill(dc, area, blend(FRAME, hover, opacity));
+            fill(dc, area, blend(frame, hover, opacity));
         }
         let (x, y) = center(layout.caption[0]);
         self.icon(dc, x, y, &[(-5, 0), (5, 0)], MUTED);
@@ -621,10 +842,10 @@ impl Theme {
         }
 
         let focused = unsafe { GetFocus() } == app.address;
-        let field = if focused { OMNIBOX_FOCUS } else { OMNIBOX };
+        let field = address_surface(app.window, focused);
         let joined = focused && app.suggestions.is_open();
         let outline = if focused && !joined {
-            rgb(70, 73, 73)
+            chrome_tint(rgb(70, 73, 73), wallpaper_color(app.window), 29)
         } else {
             field
         };
@@ -662,7 +883,14 @@ impl Theme {
         } else {
             Glyph::Info
         };
-        glyph::draw(dc, address_icon, x, y, s(14), MUTED);
+        let icon = app
+            .inline_address
+            .completion
+            .as_ref()
+            .and_then(|completion| crate::site_icons::for_url(&completion.source_url));
+        if !icon.is_some_and(|icon| site_icon(dc, &icon, x, y, s(16))) {
+            glyph::draw(dc, address_icon, x, y, s(14), MUTED);
+        }
 
         self.protection(dc, layout.shield, tab);
         for (area, icon) in [
@@ -690,41 +918,60 @@ impl Theme {
 
     fn new_tab(&self, dc: HDC, app: &App, layout: &Layout) {
         let s = |value| self.s(value);
+        let appearance = &app.preferences.options.new_tab;
+        let light = !app.private && super::customize_panel::is_light(appearance.mode);
+        let accent = from_rgb(appearance.accent());
+        let text = if light { rgb(32, 35, 44) } else { TEXT };
+        let neutral = if light { rgb(245, 246, 250) } else { PANEL };
+        let surface = if app.private {
+            PANEL
+        } else {
+            blend(neutral, accent, if appearance.color == 0 { 0 } else { 23 })
+        };
+        let chip = if app.private || (!light && appearance.color == 0) {
+            CHIP
+        } else {
+            blend(surface, accent, if light { 112 } else { 78 })
+        };
+        let radius = self.frame_radius(app, layout);
+        smooth_frame(dc, layout.home, radius, surface, LINE);
+        if let Some(wallpaper) = &app.wallpaper {
+            wallpaper.cover(dc, inset(layout.home, 1), radius.saturating_sub(1));
+        }
         for (index, area) in layout.shortcuts.iter().enumerate() {
             let x = center(*area).0;
             let y = area.top + s(23);
             let tile = rect(x - s(23), y - s(23), x + s(23), y + s(23));
-            rounded(dc, tile, s(16), CHIP, CHIP);
-            let title = if let Some(link) = app.shortcuts.entries.get(index) {
+            rounded(dc, tile, s(16), chip, chip);
+            let title = if let Some(link) = app.home_shortcuts().get(index) {
                 let initial: String = link
                     .name
                     .chars()
                     .take(1)
                     .flat_map(char::to_uppercase)
                     .collect();
-                self.text(dc, &initial, tile, TEXT, self.heading, DT_CENTER);
+                self.text(dc, &initial, tile, text, self.heading, DT_CENTER);
                 link.name.as_str()
             } else {
-                self.plus(dc, (x, y), TEXT);
+                self.plus(dc, (x, y), text);
                 "Add shortcut"
             };
-            self.text(
-                dc,
-                title,
-                rect(
-                    area.left - s(7),
-                    area.top + s(57),
-                    area.right + s(7),
-                    area.bottom + s(5),
-                ),
-                TEXT,
-                self.normal,
-                DT_CENTER,
+            let label = rect(
+                area.left - s(7),
+                area.top + s(57),
+                area.right + s(7),
+                area.bottom + s(5),
             );
+            if app.wallpaper.is_some() {
+                rounded(dc, label, s(12), surface, surface);
+            }
+            self.text(dc, title, label, text, self.normal, DT_CENTER);
         }
-        let (x, y) = center(layout.customize);
-        rounded(dc, layout.customize, s(32), CHIP, CHIP);
-        glyph::draw(dc, Glyph::Edit, x, y, s(18), TEXT);
+        if !app.private {
+            let (x, y) = center(layout.customize);
+            rounded(dc, layout.customize, s(32), chip, chip);
+            glyph::draw(dc, Glyph::Edit, x, y, s(18), text);
+        }
     }
 
     fn shortcut_dialog(&self, dc: HDC, layout: &Layout) {

@@ -10,11 +10,13 @@ mod chromium;
 mod chromium_linux;
 #[cfg(all(windows, feature = "embedded-chromium"))]
 mod chromium_windows;
+mod customize;
 mod icon_paths;
 mod import_data;
 mod preferences;
 mod search;
 mod shortcuts;
+mod site_icons;
 #[cfg(windows)]
 mod ui;
 #[cfg(target_os = "linux")]

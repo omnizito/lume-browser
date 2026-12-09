@@ -7,6 +7,7 @@
 | EasyList and EasyPrivacy | The [EasyList authors](https://easylist.to/). The unmodified snapshots in `filters/` are redistributed under [CC BY-SA 3.0 Unported](https://creativecommons.org/licenses/by-sa/3.0/). The project also offers them under [GPL 3.0 or later](https://easylist.to/pages/licence.html). The bundled files retain their upstream headers and revision identifiers. |
 | Inter | The Inter Project Authors. See the [SIL Open Font License 1.1](assets/Inter-OFL.txt). |
 | Lucide | Lucide Contributors and Cole Bemis. The [Lucide and Feather license text](assets/Lucide-LICENSE.txt) covers the vector icon geometry. |
+| Starter site icons | The bundled icons identify [Gmail](https://www.gstatic.com/images/branding/product/2x/gmail_2020q4_32dp.png), [GitHub](https://github.githubassets.com/favicons/favicon-dark.png), [Google](https://www.google.com/images/branding/googleg/2x/googleg_standard_color_32dp.png), [Wikipedia](https://en.wikipedia.org/static/images/icons/wikipedia.png), and [YouTube](https://www.youtube.com/favicon.ico). The marks belong to their respective owners. |
 | scraper | Used to read bookmarks from HTML exports. Licensed under ISC. |
 
 ## scraper license

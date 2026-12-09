@@ -5,7 +5,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use crate::search::save_preference;
+use crate::{customize::NewTab, search::save_preference};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum BrowserLayout {
@@ -39,6 +39,7 @@ pub enum Switch {
 #[derive(Clone)]
 pub struct Options {
     pub layout: BrowserLayout,
+    pub new_tab: NewTab,
     center: bool,
     minimal: bool,
     progress: bool,
@@ -51,6 +52,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             layout: BrowserLayout::Classic,
+            new_tab: NewTab::default(),
             center: false,
             minimal: true,
             progress: true,
@@ -111,6 +113,7 @@ impl Preferences {
         Self {
             options: Options {
                 layout,
+                new_tab: serde_json::from_value(stored["new_tab"].clone()).unwrap_or_default(),
                 center: read("center_address", fallback.center),
                 minimal: read("minimal_address", fallback.minimal),
                 progress: read("progress", fallback.progress),
@@ -123,10 +126,14 @@ impl Preferences {
     }
 
     pub fn save(&mut self, options: Options) -> io::Result<()> {
-        let stored = json!({"layout": options.layout as usize, "center_address": options.center, "minimal_address": options.minimal,
+        let stored = json!({"layout": options.layout as usize, "new_tab": options.new_tab, "center_address": options.center, "minimal_address": options.minimal,
             "progress": options.progress, "rounded_frame": options.rounded, "blocking": options.blocking, "memory_saver": options.memory});
         save_preference(&self.path, &serde_json::to_vec(&stored)?)?;
         self.options = options;
         Ok(())
+    }
+
+    pub fn wallpaper_path(&self) -> PathBuf {
+        self.path.with_file_name("new-tab-wallpaper")
     }
 }

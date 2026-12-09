@@ -1,4 +1,6 @@
 use std::{
+    cmp::Reverse,
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -7,7 +9,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::{address::web_url, search::save_preference};
+use crate::{address::web_url, import_data::Store, search::save_preference};
 
 #[derive(Clone)]
 pub struct Shortcut {
@@ -23,6 +25,37 @@ pub struct Shortcuts {
 
 impl Shortcuts {
     pub const LIMIT: usize = 7;
+
+    pub fn most_visited(history: &Store) -> Vec<Shortcut> {
+        let mut sites = HashMap::new();
+        for entry in history.load().unwrap_or_default().history {
+            let Some(mut url) = web_url(&entry.url) else {
+                continue;
+            };
+            url.set_path("/");
+            url.set_query(None);
+            url.set_fragment(None);
+            let site = sites.entry(url).or_insert((0_u64, 0));
+            site.0 += u64::from(entry.visit_count.max(1));
+            site.1 = site.1.max(entry.last_visit);
+        }
+        let mut ranked: Vec<_> = sites.into_iter().collect();
+        ranked.sort_by(|(left_url, left), (right_url, right)| {
+            (Reverse(*left), left_url.as_str()).cmp(&(Reverse(*right), right_url.as_str()))
+        });
+        ranked
+            .into_iter()
+            .take(Self::LIMIT)
+            .map(|(url, _)| Shortcut {
+                name: url
+                    .host_str()
+                    .unwrap_or_default()
+                    .trim_start_matches("www.")
+                    .into(),
+                url,
+            })
+            .collect()
+    }
 
     pub fn load(directory: &Path) -> Self {
         let path = directory.join("shortcuts.json");

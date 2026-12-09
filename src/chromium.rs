@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use cef::*;
 
-use crate::{address::web_url, blocking::filter_engine};
+use crate::{address::web_url, blocking::filter_engine, site_icons};
 
 thread_local! {
     static FILTERS: OnceCell<adblock::Engine> = const { OnceCell::new() };
@@ -59,6 +59,7 @@ impl Runtime {
         };
         let mut app = ChromiumApp::new();
         if initialize(Some(args), Some(&settings), Some(&mut app), sandbox) == 1 {
+            site_icons::configure(&profile);
             return Ok(Some(Self));
         }
         let code = get_exit_code();
@@ -125,6 +126,7 @@ impl Drop for Runtime {
 
 pub enum Event {
     Changed,
+    SiteIconChanged,
     Open(String),
     Shortcut { key: i32, modifiers: u32 },
 }
@@ -137,6 +139,14 @@ pub struct State {
     pub ready: AtomicBool,
     events: Mutex<VecDeque<Event>>,
     title: Mutex<String>,
+    favicon_request: Mutex<Option<FaviconRequest>>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FaviconRequest {
+    origin: String,
+    url: String,
+    generation: u64,
 }
 
 impl State {
@@ -245,6 +255,59 @@ wrap_display_handler! {
         fn on_address_change(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _url: Option<&CefString>) {
             if frame.is_some_and(|frame| frame.is_main() != 0) {
                 self.state.post(Event::Changed);
+            }
+        }
+
+        fn on_favicon_urlchange(&self, browser: Option<&mut Browser>, icon_urls: Option<&mut CefStringList>) {
+            let Some(browser) = browser else { return };
+            let Some(page_url) = browser.main_frame()
+                .and_then(|frame| web_url(&CefString::from(&frame.url()).to_string())) else { return };
+            let Some(urls) = icon_urls else { return };
+            let Some(url) = (0..string_list_size(Some(urls))).find_map(|index| {
+                // The CEF binding needs an allocated string for this output parameter.
+                let mut value = CefString::from(" ");
+                if string_list_value(Some(urls), index, Some(&mut value)) == 0 {
+                    return None;
+                }
+                web_url(&value.to_string())
+            }) else { return };
+            let Some(host) = browser.host() else { return };
+            let request = FaviconRequest {
+                origin: page_url.origin().ascii_serialization(),
+                url: url.into(),
+                generation: site_icons::generation(),
+            };
+            if let Ok(mut previous) = self.state.favicon_request.lock() {
+                if previous.as_ref() == Some(&request) {
+                    return;
+                }
+                *previous = Some(request.clone());
+            }
+            let url = CefString::from(request.url.as_str());
+            let mut callback = TabFavicon::new(self.state.clone(), request);
+            host.download_image(Some(&url), 1, 32, 0, Some(&mut callback));
+        }
+    }
+}
+
+wrap_download_image_callback! {
+    struct TabFavicon { state: Arc<State>, request: FaviconRequest }
+    impl DownloadImageCallback {
+        fn on_download_image_finished(&self, _url: Option<&CefString>, status: i32, image: Option<&mut Image>) {
+            if status >= 400 || !self.state.favicon_request.lock()
+                .is_ok_and(|latest| latest.as_ref() == Some(&self.request)) {
+                return;
+            }
+            let (mut width, mut height) = (0, 0);
+            let Some(png) = image.and_then(|image| image.as_png(1.0, 1, Some(&mut width), Some(&mut height))) else { return };
+            let size = png.size();
+            if size > site_icons::MAX_PNG_BYTES {
+                return;
+            }
+            let mut bytes = vec![0; size];
+            if png.data(Some(&mut bytes), 0) == size
+                && site_icons::save(&self.request.origin, self.request.generation, bytes) {
+                self.state.post(Event::SiteIconChanged);
             }
         }
     }

@@ -43,6 +43,20 @@ window.popup treeview.view:selected { background-color: #454a50; color: #f5f6ff;
 .lume .tab-enter { animation: tab-enter 150ms ease-out; }
 .lume .tab-close { border: none; padding: 0 4px; min-height: 22px; background: transparent; }
 .lume .brand-title { font-size: 30px; font-weight: bold; color: #f4f3ff; }
+.lume .home-pencil { border-radius: 18px; padding: 6px; min-width: 20px; min-height: 20px; }
+.lume .brand-title.on-wallpaper { color: #f4f3ff; text-shadow: 0 1px 5px #20232c; }
+.lume .customize-panel { background: #202129; border: 1px solid #363945; border-radius: 13px; }
+.lume .customize-header { padding: 7px 14px; font-size: 16px; font-weight: 700; border-bottom: 1px solid #363945; }
+.lume .customize-header button { padding: 4px; background: transparent; border-color: transparent; border-radius: 8px; }
+.lume .customize-header button:hover { background: #363945; }
+.lume .customize-body { padding: 10px 12px 12px; }
+.lume .customize-section { background: #292b35; padding: 9px; border-radius: 10px; }
+.lume .customize-section > label:first-child { color: #b9becb; font-size: 12px; font-weight: 700; margin-bottom: 2px; }
+.lume .customize-section button { padding: 4px 7px; background: #30333e; border-color: #363945; }
+.lume .customize-section button:hover { border-color: #8188a2; }
+.lume .customize-section .customize-selected { background: #393e54; color: #d3d9ff; border-color: #929dd7; }
+.lume .customize-section .customize-swatch { color: #242735; font-weight: 700; padding: 0; min-height: 25px; }
+.lume .customize-section .customize-swatch-active { border-color: #f0f0f3; }
 .lume .settings { padding: 28px 42px; }
 .lume .tabs tab, .lume .settings, .lume .settings label, .lume .settings combobox button {
     font-family: "Inter", "Noto Sans", sans-serif;
