@@ -40,6 +40,11 @@ const PROTECTION: u32 = 18;
 const TOGGLE_BLOCK: u32 = 19;
 const RELOAD: u32 = 20;
 const IMPORTED_BOOKMARKS: u32 = 21;
+const WORKSPACES: u32 = 22;
+const OPEN_SPLIT: u32 = 23;
+const CLOSE_SPLIT: u32 = 24;
+#[cfg(feature = "embedded-chromium")]
+const MEMORY_PANEL: u32 = 25;
 const HISTORY_ENTRY: u32 = 100;
 const BOOKMARK_ENTRY: u32 = 200;
 const CLIPBOARD_UNICODE_TEXT: u32 = 13;
@@ -93,11 +98,19 @@ impl App {
             Row::submenu("History", History, history),
             Row::item(DOWNLOADS, "Downloads", Download, "Ctrl+J"),
             Row::submenu("Bookmarks", Star, bookmarks),
-            Row::submenu(
-                "Tab groups",
-                Groups,
-                vec![Row::item(0, "No groups", Groups, "").disabled(true)],
-            ),
+            Row::item(WORKSPACES, "Workspaces", Groups, "").disabled(self.private),
+            Row::item(
+                OPEN_SPLIT,
+                if current.split.is_some() {
+                    "Change split page…"
+                } else {
+                    "Open split view…"
+                },
+                Window,
+                "",
+            )
+            .disabled(!can_use_page),
+            Row::item(CLOSE_SPLIT, "Close split view", Close, "").disabled(current.split.is_none()),
             Row::item(EXTENSIONS, "Extensions", Extensions, ""),
             Row::item(CLEAR, "Clear browsing data…", Trash, "Ctrl+Shift+Del"),
             Row::Divider,
@@ -126,6 +139,8 @@ impl App {
                 Tools,
                 vec![
                     Row::item(PERFORMANCE, "Performance", Speed, ""),
+                    #[cfg(feature = "embedded-chromium")]
+                    Row::item(MEMORY_PANEL, "Memory panel", Speed, ""),
                     Row::item(RELOAD, "Reload page", Reset, "Ctrl+R").disabled(!can_use_page),
                     Row::Divider,
                     Row::item(EXIT, "Exit", Power, ""),
@@ -268,6 +283,11 @@ impl App {
                 NEW_TAB => self.add_tab(),
                 NEW_WINDOW => self.new_window(self.private)?,
                 PRIVATE => self.new_window(true)?,
+                WORKSPACES => self.show_workspaces(self.layout().menu)?,
+                OPEN_SPLIT => self.begin_address_action(crate::workspaces::AddressAction::Split),
+                CLOSE_SPLIT => self.close_split(),
+                #[cfg(feature = "embedded-chromium")]
+                MEMORY_PANEL => self.request_memory_panel(0),
                 HISTORY => self.key(KeyCommand::History)?,
                 DOWNLOADS => self.show_downloads()?,
                 CLEAR => self.clear_browsing_data()?,

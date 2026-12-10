@@ -13,6 +13,8 @@ mod chromium_windows;
 mod customize;
 mod icon_paths;
 mod import_data;
+#[cfg(feature = "embedded-chromium")]
+mod memory;
 mod preferences;
 mod search;
 mod shortcuts;
@@ -22,6 +24,7 @@ mod ui;
 #[cfg(target_os = "linux")]
 #[path = "linux_ui.rs"]
 mod ui;
+mod workspaces;
 
 pub fn run() -> i32 {
     match ui::run() {

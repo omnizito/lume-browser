@@ -1,5 +1,5 @@
 use std::{
-    cell::{Cell, OnceCell, RefCell},
+    cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -32,6 +32,14 @@ use crate::{
 
 #[path = "linux_customize.rs"]
 mod customize_view;
+#[cfg(feature = "embedded-chromium")]
+#[path = "linux_drag.rs"]
+mod drag;
+#[cfg(feature = "embedded-chromium")]
+#[path = "linux_memory.rs"]
+mod memory_panel;
+#[path = "linux_spaces.rs"]
+mod spaces_view;
 
 fn data_path(name: &str) -> PathBuf {
     std::env::var_os(name)
@@ -163,13 +171,25 @@ struct Tab {
     frame: gtk::Overlay,
     outline: gtk::DrawingArea,
     label: gtk::Label,
-    view: OnceCell<WebView>,
+    view: RefCell<Option<Rc<WebView>>>,
+    split_box: gtk::Box,
+    panes: gtk::Paned,
+    split: RefCell<Option<WebView>>,
+    split_url: RefCell<Option<String>>,
+    saved: RefCell<Option<crate::workspaces::SavedTab>>,
+    requested_url: RefCell<String>,
     ready: Cell<bool>,
     address_draft: RefCell<String>,
     last_visit: RefCell<String>,
     settings: bool,
     protection: Cell<bool>,
     blocked: Cell<u32>,
+}
+
+impl Tab {
+    fn web_view(&self) -> Option<Rc<WebView>> {
+        self.view.borrow().clone()
+    }
 }
 
 struct Browser {
@@ -186,6 +206,9 @@ struct Browser {
     #[cfg(not(feature = "embedded-chromium"))]
     context: WebContext,
     tabs: RefCell<Vec<Rc<Tab>>>,
+    workspaces: crate::workspaces::Store,
+    workspace: RefCell<Option<String>>,
+    switching_workspace: Cell<bool>,
     search: RefCell<SearchPreference>,
     preferences: RefCell<Preferences>,
     wallpaper_color: Cell<Option<u32>>,
@@ -365,6 +388,9 @@ impl Browser {
             tabs: RefCell::new(Vec::new()),
             search: RefCell::new(SearchPreference::load(data)),
             preferences: RefCell::new(Preferences::load(data)),
+            workspaces: crate::workspaces::Store::new(data),
+            workspace: RefCell::default(),
+            switching_workspace: Cell::new(false),
             wallpaper_color: Cell::new(None),
             wallpaper_style: gtk::CssProvider::new(),
             shortcuts: RefCell::new(Shortcuts::load(data)),
@@ -404,12 +430,36 @@ impl Browser {
             ("Clear browsing data…", 6),
             ("Settings", 7),
             ("About Lume", 11),
+            ("Workspaces…", 12),
+            ("Open or change split view…", 13),
+            ("Close split view", 14),
             ("Close tab", 8),
             ("Print…", 9),
             ("Full screen", 10),
+            #[cfg(feature = "embedded-chromium")]
+            ("Memory panel", 15),
         ] {
             let button = gtk::Button::with_label(text);
             button.set_sensitive(!private || action != 5);
+            if private && action == 12 {
+                button.set_sensitive(false);
+            }
+            if matches!(action, 13 | 14) {
+                let browser = Rc::downgrade(&browser);
+                let button_ref = button.downgrade();
+                popover.connect_show(move |_| {
+                    if let (Some(browser), Some(button)) = (browser.upgrade(), button_ref.upgrade())
+                    {
+                        button.set_sensitive(browser.current().is_some_and(|tab| {
+                            if action == 13 {
+                                tab.view.borrow().is_some()
+                            } else {
+                                tab.split.borrow().is_some()
+                            }
+                        }));
+                    }
+                });
+            }
             actions.add(&button);
             let this = Rc::downgrade(&browser);
             let popup = popover.downgrade();
@@ -444,6 +494,11 @@ impl Browser {
                         about.run();
                         about.close();
                     }
+                    12 => this.report(this.show_workspaces()),
+                    13 => this.prompt_address_action(crate::workspaces::AddressAction::Split),
+                    14 => this.close_split(),
+                    #[cfg(feature = "embedded-chromium")]
+                    15 => this.show_memory_panel(),
                     _ => this.close_current(),
                 }
             });
@@ -452,6 +507,18 @@ impl Browser {
         actions.show_all();
         menu.set_popover(Some(&popover));
         browser.connect_controls(&plus);
+        #[cfg(feature = "embedded-chromium")]
+        browser.connect_tab_drop();
+        let this = Rc::downgrade(&browser);
+        browser.window.connect_delete_event(move |_, _| {
+            if let Some(this) = this.upgrade()
+                && let Err(error) = this.save_current_workspace()
+            {
+                this.report(Err(error));
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
         #[cfg(not(feature = "embedded-chromium"))]
         let this = Rc::downgrade(&browser);
         #[cfg(not(feature = "embedded-chromium"))]
@@ -544,7 +611,9 @@ impl Browser {
             }
             if let Some(this) = this.upgrade()
                 && let Some(index) = this.notebook.current_page()
-                && this.current().is_some_and(|tab| tab.view.get().is_some())
+                && this
+                    .current()
+                    .is_some_and(|tab| tab.view.borrow().is_some())
             {
                 this.update(index as usize, true);
                 if entry.has_focus() {
@@ -563,8 +632,12 @@ impl Browser {
         self.notebook.connect_switch_page(move |_, _, index| {
             if let Some(this) = this.upgrade() {
                 this.dismiss_suggestions();
+                if this.switching_workspace.get() {
+                    return;
+                }
                 if let Some(previous) = this.active_tab.borrow_mut().take()
-                    && previous.view.get().is_none()
+                    && previous.view.borrow().is_none()
+                    && previous.saved.borrow().is_none()
                     && !previous.settings
                 {
                     previous
@@ -579,6 +652,7 @@ impl Browser {
                     this.rebuild_home(tab);
                 }
                 this.update(index as usize, true);
+                this.queue_saved_tab(index);
             }
         });
         let this = Rc::downgrade(self);
@@ -604,7 +678,7 @@ impl Browser {
             let this = Rc::downgrade(self);
             button.connect_clicked(move |_| {
                 if let Some(tab) = this.upgrade().and_then(|this| this.current())
-                    && let Some(view) = tab.view.get()
+                    && let Some(view) = tab.web_view()
                 {
                     match action {
                         0 => view.go_back(),
@@ -641,7 +715,7 @@ impl Browser {
                 && !this.address.has_focus()
                 && this
                     .current()
-                    .is_some_and(|tab| !tab.settings && tab.view.get().is_none())
+                    .is_some_and(|tab| !tab.settings && tab.view.borrow().is_none())
             {
                 customize_view::change_panel(&this, false);
                 return glib::Propagation::Stop;
@@ -681,18 +755,47 @@ impl Browser {
     }
 
     fn add_tab(self: &Rc<Self>, settings: bool) -> Rc<Tab> {
-        let label = gtk::Label::new(Some(if settings { "Settings" } else { "New tab" }));
+        self.add_tab_with_saved(settings, None)
+    }
+
+    fn add_tab_with_saved(
+        self: &Rc<Self>,
+        settings: bool,
+        saved: Option<crate::workspaces::SavedTab>,
+    ) -> Rc<Tab> {
+        let title = saved
+            .as_ref()
+            .map(|saved| saved.title.as_str())
+            .filter(|title| !title.is_empty())
+            .unwrap_or(if settings { "Settings" } else { "New tab" });
+        let label = gtk::Label::new(Some(title));
         label.set_max_width_chars(23);
         label.set_ellipsize(gtk::pango::EllipsizeMode::End);
         let close = icon_control(Glyph::Close, "window-close-symbolic", "Close tab");
         close.style_context().add_class("tab-close");
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         header.style_context().add_class("tab-enter");
+        #[cfg(feature = "embedded-chromium")]
+        let grab = {
+            let grab = gtk::EventBox::new();
+            grab.set_visible_window(false);
+            grab.add(&label);
+            header.pack_start(&grab, true, true, 0);
+            grab
+        };
+        #[cfg(not(feature = "embedded-chromium"))]
         header.pack_start(&label, true, true, 0);
         header.pack_end(&close, false, false, 0);
         let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let frame = gtk::Overlay::new();
-        frame.add(&page);
+        let panes = gtk::Paned::new(gtk::Orientation::Horizontal);
+        panes.set_hexpand(true);
+        panes.set_vexpand(true);
+        let split_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        split_box.set_no_show_all(true);
+        panes.pack1(&page, true, false);
+        panes.pack2(&split_box, true, false);
+        frame.add(&panes);
         let margin = if self
             .preferences
             .borrow()
@@ -731,7 +834,13 @@ impl Browser {
             frame,
             outline,
             label,
-            view: OnceCell::new(),
+            view: RefCell::default(),
+            split_box,
+            panes,
+            split: RefCell::default(),
+            split_url: RefCell::default(),
+            saved: RefCell::new(saved),
+            requested_url: RefCell::default(),
             ready: Cell::new(false),
             address_draft: RefCell::default(),
             last_visit: RefCell::default(),
@@ -740,6 +849,10 @@ impl Browser {
             blocked: Cell::new(0),
         });
         let this = Rc::downgrade(self);
+        #[cfg(feature = "embedded-chromium")]
+        if !settings {
+            self.connect_tab_drag(&tab, &grab);
+        }
         let tab_ref = Rc::downgrade(&tab);
         close.connect_clicked(move |_| {
             if let (Some(this), Some(tab)) = (this.upgrade(), tab_ref.upgrade()) {
@@ -755,9 +868,11 @@ impl Browser {
         let index = self.notebook.append_page(&tab.frame, Some(&header));
         header.show_all();
         tab.frame.show_all();
-        self.notebook.set_current_page(Some(index));
-        self.layout_toolbar(self.window.allocated_width());
-        self.update(index as usize, true);
+        if !self.switching_workspace.get() {
+            self.notebook.set_current_page(Some(index));
+            self.layout_toolbar(self.window.allocated_width());
+            self.update(index as usize, true);
+        }
         tab
     }
 
@@ -919,7 +1034,7 @@ impl Browser {
                 .filter_map(|(_, tab)| {
                     Some((
                         tab.label.text().to_string(),
-                        tab.view.get()?.uri()?.to_string(),
+                        tab.web_view()?.uri()?.to_string(),
                     ))
                 }),
         );
@@ -1039,16 +1154,15 @@ impl Browser {
                 .find_map(|(index, tab)| {
                     let index = index as u32;
                     let matches = tab
-                        .view
-                        .get()
-                        .and_then(WebView::uri)
+                        .web_view()
+                        .and_then(|view| view.uri())
                         .is_some_and(|uri| uri.as_str() == url);
                     (Some(index) != current && matches).then_some(index)
                 });
             if let Some(target) = target {
                 self.notebook.set_current_page(Some(target));
                 if let Some(tab) = self.current()
-                    && let Some(view) = tab.view.get()
+                    && let Some(view) = tab.web_view()
                 {
                     view.grab_focus();
                 }
@@ -1102,30 +1216,37 @@ impl Browser {
             Some(tab) if !tab.settings => tab,
             _ => self.add_tab(false),
         };
-        #[cfg(not(feature = "embedded-chromium"))]
-        let view = tab.view.get_or_init(|| self.create_view(&tab));
-        #[cfg(feature = "embedded-chromium")]
-        let view = if let Some(view) = tab.view.get() {
+        tab.saved.borrow_mut().take();
+        let view = if let Some(view) = tab.web_view() {
             view
         } else {
-            let widget = gtk::DrawingArea::new();
-            tab.page.pack_start(&widget, true, true, 0);
-            widget.show();
-            let view = match WebView::create(widget.clone(), tab.protection.get()) {
-                Ok(view) => view,
-                Err(error) => {
-                    tab.page.remove(&widget);
-                    self.report(Err(error));
-                    return;
+            #[cfg(not(feature = "embedded-chromium"))]
+            let view = self.create_view(&tab);
+            #[cfg(feature = "embedded-chromium")]
+            let view = {
+                let widget = gtk::DrawingArea::new();
+                tab.page.pack_start(&widget, true, true, 0);
+                widget.show();
+                let view = match WebView::create(widget.clone(), tab.protection.get()) {
+                    Ok(view) => view,
+                    Err(error) => {
+                        tab.page.remove(&widget);
+                        self.report(Err(error));
+                        return;
+                    }
+                };
+                for child in tab.page.children() {
+                    if child != view.widget {
+                        tab.page.remove(&child);
+                    }
                 }
+                view
             };
-            for child in tab.page.children() {
-                if child != view.widget {
-                    tab.page.remove(&child);
-                }
-            }
-            tab.view.get_or_init(|| view)
+            let view = Rc::new(view);
+            tab.view.replace(Some(Rc::clone(&view)));
+            view
         };
+        tab.requested_url.replace(uri.into());
         view.load_uri(uri);
         if tab.ready.get() {
             view.grab_focus();
@@ -1253,7 +1374,8 @@ impl Browser {
         }
         let tabs = self.tabs.borrow().clone();
         for tab in tabs {
-            let Some(view) = tab.view.get() else { continue };
+            self.poll_split(&tab);
+            let Some(view) = tab.web_view() else { continue };
             for event in view.page.state.take_events() {
                 match event {
                     Event::Changed => {
@@ -1271,7 +1393,7 @@ impl Browser {
                                 .load(std::sync::atomic::Ordering::Relaxed),
                         );
                         if tab.ready.get() && !view.is_loading() {
-                            self.record_visit(view, &tab);
+                            self.record_visit(&view, &tab);
                         }
                         self.refresh(&tab);
                     }
@@ -1321,7 +1443,7 @@ impl Browser {
     }
 
     fn refresh(&self, tab: &Rc<Tab>) {
-        if let Some(view) = tab.view.get() {
+        if let Some(view) = tab.web_view() {
             let title = view
                 .title()
                 .filter(|title| !title.is_empty())
@@ -1348,7 +1470,8 @@ impl Browser {
         let Some(tab) = self.tabs.borrow().get(index).cloned() else {
             return;
         };
-        let view = tab.view.get();
+        let view = tab.web_view();
+        let view = view.as_deref();
         let options = &self.preferences.borrow().options;
         if !self.address.has_focus() || force {
             let uri = if tab.settings {
@@ -1362,6 +1485,8 @@ impl Browser {
                 } else {
                     uri
                 }
+            } else if let Some(saved) = tab.saved.borrow().as_ref() {
+                saved.url.as_str().into()
             } else {
                 tab.address_draft.borrow().as_str().into()
             };
@@ -1406,20 +1531,28 @@ impl Browser {
                 "Lume".into()
             }
         };
-        self.window.set_title(&window_title);
+        if let Some(workspace) = self.workspace.borrow().as_ref() {
+            self.window
+                .set_title(&format!("{window_title} — {workspace}"));
+        } else {
+            self.window.set_title(&window_title);
+        }
     }
 
     fn toggle(&self) {
         if let Some(tab) = self.current()
-            && let Some(view) = tab.view.get()
+            && let Some(view) = tab.web_view()
         {
             let enabled = !tab.protection.get();
             #[cfg(not(feature = "embedded-chromium"))]
-            apply_blocking(view, enabled, true, &tab);
+            apply_blocking(&view, enabled, true, &tab);
             #[cfg(feature = "embedded-chromium")]
             {
                 tab.protection.set(enabled);
                 view.set_protection(enabled);
+                if let Some(split) = tab.split.borrow().as_ref() {
+                    split.set_protection(enabled);
+                }
                 self.refresh(&tab);
             }
         }
@@ -1693,16 +1826,9 @@ impl Browser {
         #[cfg(feature = "embedded-chromium")]
         if !private
             && !self.private
-            && let Some(application) = self.window.application()
+            && let Some(browser) = self.new_chromium_window()
         {
-            let browser = Browser::new(&application, &self.data, false);
-            browser.add_tab(false);
-            browser.window.show_all();
             browser.focus_address();
-            let owner = RefCell::new(Some(Rc::clone(&browser)));
-            browser.window.connect_destroy(move |_| {
-                owner.borrow_mut().take();
-            });
             return;
         }
         let result = (|| {
@@ -1727,6 +1853,19 @@ impl Browser {
             Ok(())
         })();
         self.report(result);
+    }
+
+    #[cfg(feature = "embedded-chromium")]
+    fn new_chromium_window(&self) -> Option<Rc<Self>> {
+        let application = self.window.application()?;
+        let browser = Browser::new(&application, &self.data, self.private);
+        browser.add_tab(false);
+        browser.window.show_all();
+        let owner = RefCell::new(Some(Rc::clone(&browser)));
+        browser.window.connect_destroy(move |_| {
+            owner.borrow_mut().take();
+        });
+        Some(browser)
     }
 
     fn open_downloads(&self) -> Result<()> {
@@ -1773,10 +1912,10 @@ impl Browser {
 
     fn print_page(&self) {
         if let Some(tab) = self.current()
-            && let Some(view) = tab.view.get()
+            && let Some(view) = tab.web_view()
         {
             #[cfg(not(feature = "embedded-chromium"))]
-            PrintOperation::new(view).run_dialog(Some(&self.window));
+            PrintOperation::new(view.as_ref()).run_dialog(Some(&self.window));
             #[cfg(feature = "embedded-chromium")]
             view.print();
         }
@@ -1796,7 +1935,7 @@ impl Browser {
 
     fn zoom(&self, step: f64) {
         if let Some(tab) = self.current()
-            && let Some(view) = tab.view.get()
+            && let Some(view) = tab.web_view()
         {
             view.set_zoom_level(if step == 0.0 {
                 1.0
@@ -1974,7 +2113,7 @@ impl Browser {
     }
 
     fn rebuild_home(self: &Rc<Self>, tab: &Tab) {
-        if !tab.settings && tab.view.get().is_none() {
+        if !tab.settings && tab.view.borrow().is_none() && tab.saved.borrow().is_none() {
             for child in tab.page.children() {
                 tab.page.remove(&child);
             }
@@ -1994,7 +2133,7 @@ impl Browser {
             return Ok(());
         }
         if let Some(tab) = self.current()
-            && let Some(view) = tab.view.get()
+            && let Some(view) = tab.web_view()
             && let Some(url) = view.uri().and_then(|uri| web_url(&uri))
         {
             let name = view

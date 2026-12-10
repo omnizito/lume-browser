@@ -68,3 +68,6 @@ window.popup treeview.view:selected { background-color: #454a50; color: #f5f6ff;
 .lume.import-dialog label { color: #edf0f0; }
 .lume.import-dialog label:disabled { color: #868c8c; }
 .lume.import-dialog .import-submit:not(:disabled) { background: #bac3ff; color: #191e39; }
+.lume.memory-panel list { background: #252727; color: #edf0f0; border-radius: 8px; }
+.lume.memory-panel .memory-total { font-size: 16px; font-weight: 700; }
+.lume.memory-panel .memory-note { color: #bfc5c5; }

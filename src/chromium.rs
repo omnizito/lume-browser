@@ -5,7 +5,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
 };
 
@@ -174,7 +174,54 @@ pub struct Page {
     pub state: Arc<State>,
 }
 
+const HEAP_REQUEST: i32 = 8121;
+
+pub struct HeapSample {
+    _registration: Registration,
+    bytes: Arc<AtomicU64>,
+}
+
+impl HeapSample {
+    pub fn bytes(&self) -> Option<u64> {
+        self.bytes.load(Relaxed).checked_sub(1)
+    }
+}
+
+wrap_dev_tools_message_observer! {
+    struct HeapObserver { bytes: Arc<AtomicU64> }
+    impl DevToolsMessageObserver {
+        fn on_dev_tools_method_result(&self, _browser: Option<&mut Browser>, id: i32,
+            success: i32, result: Option<&[u8]>) {
+            if id == HEAP_REQUEST && success != 0
+                && let Some(data) = result.and_then(|data| serde_json::from_slice::<serde_json::Value>(data).ok())
+                && let Some(bytes) = data.get("usedSize").and_then(serde_json::Value::as_f64)
+            {
+                self.bytes.store((bytes as u64).saturating_add(1), Relaxed);
+            }
+        }
+    }
+}
+
 impl Page {
+    pub fn sample_heap(&self) -> Option<HeapSample> {
+        let host = self.browser.host()?;
+        let bytes = Arc::new(AtomicU64::new(0));
+        let mut observer = HeapObserver::new(Arc::clone(&bytes));
+        let registration = host.add_dev_tools_message_observer(Some(&mut observer))?;
+        if host.execute_dev_tools_method(
+            HEAP_REQUEST,
+            Some(&CefString::from("Runtime.getHeapUsage")),
+            None,
+        ) == 0
+        {
+            return None;
+        }
+        Some(HeapSample {
+            _registration: registration,
+            bytes,
+        })
+    }
+
     pub fn create(window: WindowInfo, context: &mut RequestContext, enabled: bool) -> Result<Self> {
         let state = Arc::new(State::default());
         state.enabled.store(enabled, Relaxed);

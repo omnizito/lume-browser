@@ -16,7 +16,7 @@ SetCompressor /SOLID lzma
   !define LUME_OUTPUT "..\dist\Lume-Windows-x64-Setup.exe"
 !endif
 !ifndef LUME_VERSION
-  !define LUME_VERSION "0.6.0"
+  !define LUME_VERSION "0.7.0"
 !endif
 
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"

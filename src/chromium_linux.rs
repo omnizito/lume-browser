@@ -3,7 +3,7 @@ use std::{cell::Cell, ffi::c_void, os::raw::c_ulong, sync::atomic::Ordering::Rel
 use anyhow::{Context, Result, ensure};
 use cef::{ImplBrowser, ImplBrowserHost, ImplCookieManager, ImplRequestContext};
 use gtk::glib::translate::ToGlibPtr;
-use gtk::{glib, prelude::*};
+use gtk::{glib, glib::object::ObjectType, prelude::*};
 
 use crate::chromium;
 
@@ -160,7 +160,14 @@ impl View {
 
 impl Drop for View {
     fn drop(&mut self) {
-        if let Some(resize) = self.resize.take() {
+        if let Some(resize) = self.resize.take()
+            && unsafe {
+                glib::gobject_ffi::g_signal_handler_is_connected(
+                    self.widget.as_ptr().cast(),
+                    resize.as_raw(),
+                ) != 0
+            }
+        {
             self.widget.disconnect(resize);
         }
     }

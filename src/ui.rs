@@ -1,11 +1,16 @@
 mod branding;
 mod corners;
 mod customize_panel;
+#[cfg(feature = "embedded-chromium")]
+mod drag;
 mod glyph;
+#[cfg(feature = "embedded-chromium")]
+mod memory_panel;
 mod menus;
 mod paint;
 mod popup;
 mod settings;
+mod spaces;
 mod suggestions;
 
 use std::cell::{Cell, RefCell};
@@ -69,6 +74,8 @@ const SEARCH_FOCUS_TIMER: usize = 3;
 const TAB_OPEN_TIMER: usize = 4;
 #[cfg(feature = "embedded-chromium")]
 const CHROMIUM_TIMER: usize = 5;
+#[cfg(feature = "embedded-chromium")]
+const MEMORY_TIMER: usize = 6;
 const TAB_OPEN_DURATION: Duration = Duration::from_millis(150);
 const SETTINGS_URL: &str = "lume://settings";
 const ADDRESS_EDIT: usize = 1;
@@ -190,6 +197,8 @@ struct Tab {
     title: String,
     url: String,
     page: Option<Page>,
+    split: Option<Page>,
+    split_url: Option<String>,
     protection: bool,
     settings: bool,
     address_draft: String,
@@ -202,6 +211,8 @@ impl Tab {
             title: "New tab".into(),
             url: String::new(),
             page: None,
+            split: None,
+            split_url: None,
             protection: true,
             settings: false,
             address_draft: String::new(),
@@ -209,11 +220,15 @@ impl Tab {
     }
 
     fn is_blank(&self) -> bool {
-        !self.settings && self.page.is_none()
+        !self.settings && self.page.is_none() && self.url.is_empty()
     }
 }
 
 struct App {
+    #[cfg(feature = "embedded-chromium")]
+    memory_request: Option<memory_panel::Request>,
+    #[cfg(feature = "embedded-chromium")]
+    tab_drag: Option<drag::TabDrag>,
     caption_hover: Option<usize>,
     hovered_tab: Option<u64>,
     hovered_toolbar_button: Option<usize>,
@@ -223,6 +238,9 @@ struct App {
     tabs: Vec<Tab>,
     active: usize,
     next_id: u64,
+    workspaces: crate::workspaces::Store,
+    workspace: Option<String>,
+    address_action: Option<crate::workspaces::AddressAction>,
     window: HWND,
     address: HWND,
     shortcut_name: HWND,
@@ -309,6 +327,10 @@ impl App {
         let mut tab = Tab::new(1);
         tab.protection = preferences.options.enabled(Switch::Blocking);
         Ok(Self {
+            #[cfg(feature = "embedded-chromium")]
+            memory_request: None,
+            #[cfg(feature = "embedded-chromium")]
+            tab_drag: None,
             caption_hover: None,
             hovered_tab: None,
             hovered_toolbar_button: None,
@@ -318,6 +340,9 @@ impl App {
             tabs: vec![tab],
             active: 0,
             next_id: 2,
+            workspaces: crate::workspaces::Store::new(&directory),
+            workspace: None,
+            address_action: None,
             window,
             address,
             shortcut_name,
@@ -469,7 +494,32 @@ impl App {
 
     fn place_active_page(&self, layout: &paint::Layout) {
         let radius = (self.theme.frame_radius(self, layout) - 1).max(0);
-        let page = self.tabs[self.active].page.as_ref();
+        let tab = &self.tabs[self.active];
+        let page = tab.page.as_ref();
+        if let Some(side) = &tab.split {
+            if layout.fullscreen {
+                side.set_visible(false);
+            } else {
+                if let Some(corners) = &self.page_corners {
+                    corners.hide();
+                }
+                let area = layout.content;
+                let middle = area.left + (area.right - area.left) / 2;
+                let gap = self.theme.s(3);
+                let (left, left_size) =
+                    web_rect(paint::rect(area.left, area.top, middle - gap, area.bottom));
+                let (right, right_size) =
+                    web_rect(paint::rect(middle + gap, area.top, area.right, area.bottom));
+                if let Some(page) = page {
+                    page.place(left, left_size, 0);
+                }
+                side.place(right, right_size, 0);
+                if side.state.ready.get() && !side.is_visible() {
+                    side.set_visible(true);
+                }
+                return;
+            }
+        }
         let ready = page.is_some_and(|page| page.state.ready.get());
         let mut fallback_radius = radius;
         if let Some(corners) = &self.page_corners {
@@ -718,6 +768,9 @@ impl App {
     }
 
     fn update_address(&mut self, force: bool) {
+        if self.address_action.is_some() {
+            return;
+        }
         let focused = unsafe { GetFocus() == self.address };
         let value = self.address_value(focused);
         if force || (!focused && self.active_address != value) {
@@ -729,6 +782,9 @@ impl App {
     }
 
     fn leave_active(&mut self) {
+        if self.finish_address_action().is_some() {
+            self.update_address(true);
+        }
         self.dismiss_suggestions();
         self.editing_shortcut = false;
         let tab = &mut self.tabs[self.active];
@@ -738,6 +794,9 @@ impl App {
     }
 
     fn hide_page(&self, index: usize) {
+        if let Some(page) = &self.tabs[index].split {
+            page.set_visible(false);
+        }
         if let Some(page) = &self.tabs[index].page {
             page.set_visible(false);
             #[cfg(not(feature = "embedded-chromium"))]
@@ -748,6 +807,7 @@ impl App {
     }
 
     fn show_active(&mut self) {
+        self.finish_address_action();
         self.dismiss_suggestions();
         self.update_address(true);
         self.update_window_title();
@@ -761,6 +821,9 @@ impl App {
             self.leave_active();
             let previous = self.active;
             self.active = index;
+            if let Err(error) = self.load_saved_tab() {
+                show_error(&format!("{error:#}"));
+            }
             self.show_active();
             self.hide_page(previous);
         }
@@ -859,6 +922,9 @@ impl App {
             self.editing_shortcut = false;
             let previous = self.tabs.remove(index);
             self.active = self.active.min(self.tabs.len() - 1);
+            if let Err(error) = self.load_saved_tab() {
+                show_error(&format!("{error:#}"));
+            }
             self.show_active();
             drop(previous);
         } else {
@@ -875,6 +941,12 @@ impl App {
         if self.tabs[self.active].settings {
             self.add_tab();
         }
+        self.navigate_primary(url)?;
+        self.show_active();
+        Ok(())
+    }
+
+    fn navigate_primary(&mut self, url: &str) -> Result<()> {
         let bounds = self.layout().web_bounds();
         if self.tabs[self.active].page.is_none() {
             let tab = &self.tabs[self.active];
@@ -889,7 +961,6 @@ impl App {
                 tab.title = url.host_str().unwrap_or("Lume").to_owned();
             }
         }
-        self.show_active();
         Ok(())
     }
 
@@ -933,11 +1004,20 @@ impl App {
         let events: Vec<_> = self
             .tabs
             .iter()
-            .filter_map(|tab| tab.page.as_ref().map(|page| (tab.id, page.poll())))
+            .flat_map(|tab| {
+                [(false, tab.page.as_ref()), (true, tab.split.as_ref())]
+                    .into_iter()
+                    .filter_map(move |(split, page)| page.map(|page| (tab.id, split, page.poll())))
+            })
             .collect();
-        for (id, items) in events {
+        for (id, split, items) in events {
             for item in items {
                 match item {
+                    Event::Changed if split => {
+                        if id == self.tabs[self.active].id {
+                            self.place_active_page(&self.layout());
+                        }
+                    }
                     Event::Changed => self.refresh(id),
                     Event::SiteIconChanged => {
                         self.suggestions.invalidate();
@@ -951,7 +1031,22 @@ impl App {
                             modifiers & Flags::EVENTFLAG_ALT_DOWN.0 as u32 != 0,
                             modifiers & Flags::EVENTFLAG_SHIFT_DOWN.0 as u32 != 0,
                         ) {
-                            self.key(command)?;
+                            if split
+                                && matches!(
+                                    command,
+                                    KeyCommand::Back | KeyCommand::Forward | KeyCommand::Reload
+                                )
+                            {
+                                if let Some(page) = &self.tabs[self.active].split {
+                                    match command {
+                                        KeyCommand::Back => page.back(),
+                                        KeyCommand::Forward => page.forward(),
+                                        _ => page.reload(),
+                                    }
+                                }
+                            } else {
+                                self.key(command)?;
+                            }
                         }
                     }
                     Event::Shortcut { .. } => {}
@@ -962,6 +1057,10 @@ impl App {
     }
 
     fn refresh(&mut self, id: u64) {
+        if id == 0 {
+            self.place_active_page(&self.layout());
+            return;
+        }
         let mut recorded_visit = false;
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
             && let Some(page) = &tab.page
@@ -1020,6 +1119,10 @@ impl App {
                 "Lume".into()
             }
         };
+        let title = self
+            .workspace
+            .as_ref()
+            .map_or_else(|| title.clone(), |name| format!("{title} — {name}"));
         if window_text(self.window) != title {
             unsafe { SetWindowTextW(self.window, wide(&title).as_ptr()) };
         }
@@ -1029,6 +1132,10 @@ impl App {
         let tab = &mut self.tabs[self.active];
         tab.protection = !tab.protection;
         if let Some(page) = &tab.page {
+            page.set_protection(tab.protection);
+            page.reload();
+        }
+        if let Some(page) = &tab.split {
             page.set_protection(tab.protection);
             page.reload();
         }
@@ -1085,6 +1192,10 @@ impl App {
             }
             KeyCommand::Go => {
                 let input = window_text(self.address);
+                if let Some(action) = self.finish_address_action() {
+                    self.update_address(true);
+                    return self.submit_address_action(action, &input);
+                }
                 if let Some((kind, url)) = self.suggestions.target(None) {
                     self.open_address_suggestion(kind, &url)?;
                 } else if let Some(url) = self.inline_address.target(&input) {
@@ -1105,6 +1216,10 @@ impl App {
                 });
             },
             KeyCommand::Escape => {
+                if self.finish_address_action().is_some() {
+                    self.update_address(true);
+                    return Ok(());
+                }
                 if self.suggestions.is_open() {
                     self.dismiss_suggestions();
                     self.inline_address
@@ -1161,6 +1276,9 @@ impl App {
     }
 
     fn suggest_address(&mut self) {
+        if self.address_action.is_some() {
+            return;
+        }
         let input = window_text(self.address);
         if unsafe { GetFocus() != self.address }
             || input == self.active_address
@@ -1891,6 +2009,13 @@ impl App {
                 Ok(())
             }
             Event::AddressFocus(focused) => {
+                if self.address_action.is_some() {
+                    if !focused && unsafe { GetFocus() } != self.address {
+                        self.finish_address_action();
+                        self.update_address(true);
+                    }
+                    return Ok(());
+                }
                 if !focused {
                     self.dismiss_suggestions();
                 }
@@ -2287,7 +2412,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                         cef::do_message_loop_work();
                         app.poll_chromium()
                     }
+                    #[cfg(feature = "embedded-chromium")]
+                    WM_TIMER if wp == MEMORY_TIMER => {
+                        KillTimer(hwnd, MEMORY_TIMER);
+                        app.show_memory_panel();
+                        Ok(())
+                    }
                     WM_MOUSEMOVE => {
+                        #[cfg(feature = "embedded-chromium")]
+                        if app.update_tab_drag(lp) {
+                            return 0;
+                        }
                         app.update_chrome_hover(lp);
                         Ok(())
                     }
@@ -2332,12 +2467,36 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                         app.repaint();
                         return DefWindowProcW(hwnd, message, wp, lp);
                     }
+                    #[cfg(feature = "embedded-chromium")]
+                    WM_KEYDOWN if wp as u16 == VK_ESCAPE && app.tab_drag.is_some() => {
+                        app.cancel_tab_drag();
+                        Ok(())
+                    }
+                    #[cfg(feature = "embedded-chromium")]
+                    WM_CAPTURECHANGED | WM_CANCELMODE if app.tab_drag.is_some() => {
+                        app.cancel_tab_drag();
+                        Ok(())
+                    }
                     WM_KEYDOWN => match app.content_key(wp as u16) {
                         Ok(false) => return DefWindowProcW(hwnd, message, wp, lp),
                         Ok(true) => Ok(()),
                         Err(error) => Err(error),
                     },
-                    WM_LBUTTONUP => app.click(lp as i16 as i32, (lp >> 16) as i16 as i32),
+                    #[cfg(feature = "embedded-chromium")]
+                    WM_LBUTTONDOWN => {
+                        app.begin_tab_drag(lp);
+                        Ok(())
+                    }
+                    WM_LBUTTONUP => {
+                        #[cfg(feature = "embedded-chromium")]
+                        if let Some(result) = app.end_tab_drag(lp) {
+                            if let Err(error) = result {
+                                show_error(&format!("{error:#}"));
+                            }
+                            return 0;
+                        }
+                        app.click(lp as i16 as i32, (lp >> 16) as i16 as i32)
+                    }
                     WM_RBUTTONUP => {
                         let x = lp as i16 as i32;
                         let y = (lp >> 16) as i16 as i32;
@@ -2352,6 +2511,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                         Ok(())
                     }
                     WM_CLOSE => {
+                        if let Err(error) = app.save_current_workspace() {
+                            show_error(&format!("{error:#}"));
+                            return 0;
+                        }
                         paint::set_wallpaper_color(hwnd, None);
                         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                         app.tabs.clear();
@@ -2489,19 +2652,24 @@ unsafe extern "system" fn address_proc(
 
 impl paint::Layout {
     fn web_bounds(&self) -> Rect {
-        let width = (self.content.right - self.content.left).max(1);
-        let height = (self.content.bottom - self.content.top).max(1);
-        #[cfg(feature = "embedded-chromium")]
-        return Rect {
-            x: self.content.left,
-            y: self.content.top,
-            width,
-            height,
-        };
-        #[cfg(not(feature = "embedded-chromium"))]
-        Rect {
-            position: PhysicalPosition::new(self.content.left, self.content.top).into(),
-            size: PhysicalSize::new(width as u32, height as u32).into(),
-        }
+        web_rect(self.content).0
     }
+}
+
+fn web_rect(area: RECT) -> (Rect, (i32, i32)) {
+    let width = (area.right - area.left).max(1);
+    let height = (area.bottom - area.top).max(1);
+    #[cfg(feature = "embedded-chromium")]
+    let bounds = Rect {
+        x: area.left,
+        y: area.top,
+        width,
+        height,
+    };
+    #[cfg(not(feature = "embedded-chromium"))]
+    let bounds = Rect {
+        position: PhysicalPosition::new(area.left, area.top).into(),
+        size: PhysicalSize::new(width as u32, height as u32).into(),
+    };
+    (bounds, (width, height))
 }

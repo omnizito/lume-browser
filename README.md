@@ -43,6 +43,9 @@ On systems without FUSE, run `./Lume-x86_64.AppImage --appimage-extract-and-run`
 - **Import browser data.** In Settings, open **Import browser data** (under **Profiles** on Windows), pick a browser profile, and select what to import. Lume imports bookmarks and visited pages from Chromium browsers such as Helium, Chrome, Edge, and Brave, and from Firefox. It also imports Chromium's default search engine when Lume supports it. To use an exported bookmarks HTML file or a profile in a custom location, select that option in the browser list. Passwords are excluded.
 - **Block ads and trackers.** Brave's `adblock-rust` engine uses bundled EasyList and EasyPrivacy rules. The toolbar shows blocked request counts and lets you toggle protection by tab.
 - **Start browsing quickly.** Lume creates a web view when you first navigate in a tab.
+- **Save workspaces.** Keep named sets of tabs and split views. Restored tabs load as you select them.
+- **Arrange tabs by dragging.** Reorder tabs, move them between Lume windows, or drop one outside the window to detach it. Drop a tab on the right side of a page to enter split view.
+- **Inspect memory use.** Open **Memory panel** in the browser menu (under **More tools** on Windows). View resident process memory, compare JavaScript heap estimates, and suspend background tabs until you select them again.
 - **Navigate with clear controls.** Lume uses Lucide vector icons, subtle tab and focus animations, toolbar hover shadows, and clickable tabs that reach the top edge of the Windows window.
 - **Use keyboard shortcuts.** `Ctrl+L` selects the address bar, `Ctrl+T` opens a tab, `Ctrl+W` closes the current tab, and `Ctrl+,` opens Settings.
 

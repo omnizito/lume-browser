@@ -6,7 +6,9 @@ use cef::{BrowserHost, ImplBrowser, ImplBrowserHost, ImplCookieManager, ImplRequ
 use windows_sys::Win32::{
     Foundation::HWND,
     Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn},
-    UI::WindowsAndMessaging::{MoveWindow, SW_HIDE, SW_SHOWNA, ShowWindow, WS_VISIBLE},
+    UI::WindowsAndMessaging::{
+        DestroyWindow, MoveWindow, SW_HIDE, SW_SHOWNA, SetParent, ShowWindow, WS_VISIBLE,
+    },
 };
 
 use crate::{chromium, ui};
@@ -32,6 +34,13 @@ pub struct Page {
     visible: Cell<bool>,
     bounds: Cell<Rect>,
     radius: Cell<i32>,
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        // Tear down the embedded window so closing a page cannot close Lume itself.
+        unsafe { DestroyWindow(self.window) };
+    }
 }
 
 impl Page {
@@ -85,6 +94,18 @@ impl Page {
     }
     pub fn source(&self) -> String {
         self.inner.uri().unwrap_or_default()
+    }
+
+    pub fn sample_heap(&self) -> Option<chromium::HeapSample> {
+        self.inner.sample_heap()
+    }
+
+    pub fn reparent(&self, parent: HWND) -> Result<()> {
+        if unsafe { SetParent(self.window, parent) }.is_null() {
+            return Err(std::io::Error::last_os_error())
+                .context("Could not move the Chromium page");
+        }
+        Ok(())
     }
     pub fn is_visible(&self) -> bool {
         self.visible.get()
