@@ -36,6 +36,9 @@ mod customize_view;
 #[path = "linux_drag.rs"]
 mod drag;
 #[cfg(feature = "embedded-chromium")]
+#[path = "linux_downloads.rs"]
+mod downloads_panel;
+#[cfg(feature = "embedded-chromium")]
 #[path = "linux_find.rs"]
 mod find_bar;
 #[cfg(feature = "embedded-chromium")]
@@ -489,7 +492,7 @@ impl Browser {
                     1 => this.launch_window(false),
                     2 => this.launch_window(true),
                     3 => this.report(this.show_history()),
-                    4 => this.report(this.open_downloads()),
+                    4 => this.show_downloads(),
                     5 => this.report(this.bookmark_page()),
                     6 => this.clear_data(),
                     7 => this.open_settings(),
@@ -748,7 +751,7 @@ impl Browser {
                 (true, key::comma) => this.open_settings(),
                 (true, key::n) => this.launch_window(false),
                 (true, key::h) => this.report(this.show_history()),
-                (true, key::j) => this.report(this.open_downloads()),
+                (true, key::j) => this.show_downloads(),
                 (true, key::d) => this.report(this.bookmark_page()),
                 (true, key::p) => this.print_page(),
                 (true, key::plus | key::equal) => this.zoom(0.1),
@@ -1435,7 +1438,7 @@ impl Browser {
                             (true, 0x57) => self.close_current(),
                             (true, 0x4e) => self.launch_window(shift),
                             (true, 0x48) => self.report(self.show_history()),
-                            (true, 0x4a) => self.report(self.open_downloads()),
+                            (true, 0x4a) => self.show_downloads(),
                             (true, 0x50) => self.print_page(),
                             (true, 0x2e) if shift => self.clear_data(),
                             (true, 0xbc) => self.open_settings(),
@@ -1887,6 +1890,13 @@ impl Browser {
             owner.borrow_mut().take();
         });
         Some(browser)
+    }
+
+    fn show_downloads(self: &Rc<Self>) {
+        #[cfg(feature = "embedded-chromium")]
+        self.show_downloads_panel();
+        #[cfg(not(feature = "embedded-chromium"))]
+        self.report(self.open_downloads());
     }
 
     fn open_downloads(&self) -> Result<()> {

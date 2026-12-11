@@ -565,13 +565,221 @@ wrap_keyboard_handler! {
 wrap_download_handler! {
     struct TabDownloads;
     impl DownloadHandler {
-        fn on_before_download(&self, _browser: Option<&mut Browser>, _item: Option<&mut DownloadItem>, _suggested_name: Option<&CefString>, callback: Option<&mut BeforeDownloadCallback>) -> i32 {
+        // The generated default answers 0, which silently cancels every download.
+        fn can_download(&self, _browser: Option<&mut Browser>, _url: Option<&CefString>, _request_method: Option<&CefString>) -> i32 {
+            1
+        }
+
+        fn on_before_download(&self, _browser: Option<&mut Browser>, _item: Option<&mut DownloadItem>, suggested_name: Option<&CefString>, callback: Option<&mut BeforeDownloadCallback>) -> i32 {
             if let Some(callback) = callback {
-                callback.cont(None, 1);
+                // Save straight to the Downloads folder, like current browsers, and list it in the
+                // downloads panel; only ask when that folder is unavailable.
+                let suggested = suggested_name.map(|name| name.to_string()).unwrap_or_default();
+                match download_target(&suggested) {
+                    Some(path) => callback.cont(Some(&CefString::from(path.to_string_lossy().as_ref())), 0),
+                    None => callback.cont(None, 1),
+                }
                 1
             } else {
                 0
             }
         }
+
+        fn on_download_updated(&self, _browser: Option<&mut Browser>, item: Option<&mut DownloadItem>, callback: Option<&mut DownloadItemCallback>) {
+            if let Some(item) = item {
+                track_download(item, callback.map(|callback| callback.clone()));
+            }
+        }
     }
+}
+
+/// Where a download stands, as the downloads panel shows it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DownloadState {
+    Active,
+    Paused,
+    Done,
+    Canceled,
+    Failed,
+}
+
+/// One download of this session, newest first in [`downloads`].
+#[derive(Clone, Debug)]
+pub struct DownloadEntry {
+    pub id: u32,
+    pub name: String,
+    pub path: String,
+    pub received: i64,
+    pub total: i64,
+    pub speed: i64,
+    pub state: DownloadState,
+}
+
+impl DownloadEntry {
+    /// A short status such as "4.2 MB of 10 MB · 1.1 MB/s".
+    pub fn status(&self) -> String {
+        let size = |bytes: i64| {
+            let bytes = bytes.max(0) as f64;
+            match bytes {
+                b if b >= 1e9 => format!("{:.1} GB", b / 1e9),
+                b if b >= 1e6 => format!("{:.1} MB", b / 1e6),
+                b if b >= 1e3 => format!("{:.0} KB", b / 1e3),
+                b => format!("{b:.0} B"),
+            }
+        };
+        match self.state {
+            DownloadState::Done => size(self.received.max(self.total)),
+            DownloadState::Canceled => "Canceled".into(),
+            DownloadState::Failed => "Failed".into(),
+            DownloadState::Paused => format!("Paused · {}", size(self.received)),
+            DownloadState::Active if self.total > 0 => format!(
+                "{} of {} · {}/s",
+                size(self.received),
+                size(self.total),
+                size(self.speed)
+            ),
+            DownloadState::Active => format!("{} · {}/s", size(self.received), size(self.speed)),
+        }
+    }
+
+    pub fn finished(&self) -> bool {
+        matches!(
+            self.state,
+            DownloadState::Done | DownloadState::Canceled | DownloadState::Failed
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DownloadAction {
+    Pause,
+    Resume,
+    Cancel,
+}
+
+thread_local! {
+    // CEF calls the download handler on the UI thread, which also owns the panels.
+    static DOWNLOADS: std::cell::RefCell<Vec<(DownloadEntry, Option<DownloadItemCallback>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+static DOWNLOADS_VERSION: AtomicU64 = AtomicU64::new(0);
+
+/// The user's Downloads folder.
+pub fn downloads_directory() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{System::Com::CoTaskMemFree, UI::Shell::*};
+        let mut raw = std::ptr::null_mut();
+        let found =
+            unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, 0, std::ptr::null_mut(), &mut raw) }
+                == 0;
+        let path = found.then(|| {
+            let len = (0..).take_while(|&i| unsafe { *raw.add(i) } != 0).count();
+            let wide = unsafe { std::slice::from_raw_parts(raw, len) };
+            std::path::PathBuf::from(String::from_utf16_lossy(wide))
+        });
+        unsafe { CoTaskMemFree(raw.cast()) };
+        path
+    }
+    #[cfg(target_os = "linux")]
+    {
+        gtk::glib::user_special_dir(gtk::glib::UserDirectory::Downloads)
+            .or_else(|| Some(gtk::glib::home_dir().join("Downloads")))
+    }
+}
+
+/// A free path in the Downloads folder for `suggested`, adding " (1)", " (2)"… when taken.
+fn download_target(suggested: &str) -> Option<std::path::PathBuf> {
+    let directory = downloads_directory()?;
+    std::fs::create_dir_all(&directory).ok()?;
+    let name = Path::new(suggested)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name.trim_matches(['.', ' ']))
+        .filter(|name| !name.is_empty())
+        .unwrap_or("download");
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, format!(".{extension}")),
+        _ => (name, String::new()),
+    };
+    (0..1000)
+        .map(|copy| {
+            directory.join(if copy == 0 {
+                name.to_owned()
+            } else {
+                format!("{stem} ({copy}){extension}")
+            })
+        })
+        .find(|path| !path.exists())
+}
+
+fn track_download(item: &DownloadItem, callback: Option<DownloadItemCallback>) {
+    if item.is_valid() == 0 {
+        return;
+    }
+    let path = CefString::from(&item.full_path()).to_string();
+    let state = if item.is_complete() != 0 {
+        DownloadState::Done
+    } else if item.is_canceled() != 0 {
+        DownloadState::Canceled
+    } else if item.is_interrupted() != 0 {
+        DownloadState::Failed
+    } else if item.is_paused() != 0 {
+        DownloadState::Paused
+    } else {
+        DownloadState::Active
+    };
+    let name = Path::new(&path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| CefString::from(&item.suggested_file_name()).to_string());
+    let entry = DownloadEntry {
+        id: item.id(),
+        name,
+        path,
+        received: item.received_bytes(),
+        total: item.total_bytes(),
+        speed: item.current_speed(),
+        state,
+    };
+    DOWNLOADS.with_borrow_mut(|downloads| {
+        let callback = callback.filter(|_| !entry.finished());
+        match downloads.iter_mut().find(|(known, _)| known.id == entry.id) {
+            Some(slot) => *slot = (entry, callback),
+            // The first update can arrive before a destination was chosen; wait for one.
+            None if entry.path.is_empty() && !entry.finished() => return,
+            None => downloads.insert(0, (entry, callback)),
+        }
+        DOWNLOADS_VERSION.fetch_add(1, Relaxed);
+    });
+}
+
+/// Downloads of this session, newest first.
+pub fn downloads() -> Vec<DownloadEntry> {
+    DOWNLOADS.with_borrow(|downloads| downloads.iter().map(|(entry, _)| entry.clone()).collect())
+}
+
+/// Grows whenever a download changes, so a panel can tell when to refresh.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn downloads_version() -> u64 {
+    DOWNLOADS_VERSION.load(Relaxed)
+}
+
+pub fn download_action(id: u32, action: DownloadAction) {
+    DOWNLOADS.with_borrow(|downloads| {
+        if let Some((_, Some(callback))) = downloads.iter().find(|(entry, _)| entry.id == id) {
+            match action {
+                DownloadAction::Pause => callback.pause(),
+                DownloadAction::Resume => callback.resume(),
+                DownloadAction::Cancel => callback.cancel(),
+            }
+        }
+    });
+}
+
+/// Forgets finished downloads; the files stay where they are.
+pub fn clear_finished_downloads() {
+    DOWNLOADS.with_borrow_mut(|downloads| downloads.retain(|(entry, _)| !entry.finished()));
+    DOWNLOADS_VERSION.fetch_add(1, Relaxed);
 }

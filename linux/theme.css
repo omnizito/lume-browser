@@ -25,6 +25,8 @@ window.popup treeview.view:selected { background-color: #454a50; color: #f5f6ff;
 .lume .shield { color: #ffe193; }
 .lume .find-bar { padding: 6px 12px; background: #1e2020; border-top: 1px solid #343838; }
 .lume .find-bar button { padding: 2px 6px; }
+.lume.downloads-panel list { background: #252727; color: #edf0f0; border-radius: 8px; }
+.lume .download-status { color: #a9aeae; font-size: 12px; }
 .lume .find-count { color: #a9aeae; font-size: 13px; margin: 0 6px; }
 .lume .tabs, .lume .tabs > header { background: #1e2020; border-color: #343838; }
 .lume .tabs > stack { background: #1e2020; color: #ebeeee; }

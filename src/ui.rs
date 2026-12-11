@@ -2,6 +2,8 @@ mod branding;
 mod corners;
 mod customize_panel;
 #[cfg(feature = "embedded-chromium")]
+mod downloads_panel;
+#[cfg(feature = "embedded-chromium")]
 mod drag;
 mod glyph;
 #[cfg(feature = "embedded-chromium")]
@@ -76,6 +78,8 @@ const TAB_OPEN_TIMER: usize = 4;
 const CHROMIUM_TIMER: usize = 5;
 #[cfg(feature = "embedded-chromium")]
 const MEMORY_TIMER: usize = 6;
+#[cfg(feature = "embedded-chromium")]
+const DOWNLOADS_TIMER: usize = 7;
 const TAB_OPEN_DURATION: Duration = Duration::from_millis(150);
 const SETTINGS_URL: &str = "lume://settings";
 const ADDRESS_EDIT: usize = 1;
@@ -1805,6 +1809,9 @@ impl App {
         if let Some(page) = &self.tabs[self.active].page {
             return page.show_downloads();
         }
+        #[cfg(feature = "embedded-chromium")]
+        return self.show_downloads_panel();
+        #[cfg(not(feature = "embedded-chromium"))]
         self.open_target("shell:Downloads")
     }
 
@@ -2586,6 +2593,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                         KillTimer(hwnd, MEMORY_TIMER);
                         app.show_memory_panel();
                         Ok(())
+                    }
+                    #[cfg(feature = "embedded-chromium")]
+                    WM_TIMER if wp == DOWNLOADS_TIMER => {
+                        KillTimer(hwnd, DOWNLOADS_TIMER);
+                        app.show_downloads_panel()
                     }
                     WM_MOUSEMOVE => {
                         #[cfg(feature = "embedded-chromium")]
