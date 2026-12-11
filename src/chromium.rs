@@ -137,6 +137,9 @@ pub struct State {
     pub blocked: AtomicU32,
     pub loading: AtomicBool,
     pub ready: AtomicBool,
+    /// Matches reported by the latest in-page search and the 1-based active match.
+    pub find_count: AtomicU32,
+    pub find_active: AtomicU32,
     events: Mutex<VecDeque<Event>>,
     title: Mutex<String>,
     favicon_request: Mutex<Option<FaviconRequest>>,
@@ -242,6 +245,33 @@ impl Page {
         Ok(Self { browser, state })
     }
 
+    /// Starts or continues an in-page search. `next` steps to the following match of the same text.
+    pub fn find(&self, text: &str, forward: bool, next: bool) {
+        if let Some(host) = self.browser.host() {
+            if !next {
+                self.state.find_count.store(0, Relaxed);
+                self.state.find_active.store(0, Relaxed);
+            }
+            host.find(Some(&CefString::from(text)), forward.into(), 0, next.into());
+        }
+    }
+
+    pub fn stop_find(&self) {
+        if let Some(host) = self.browser.host() {
+            host.stop_finding(1);
+        }
+        self.state.find_count.store(0, Relaxed);
+        self.state.find_active.store(0, Relaxed);
+    }
+
+    /// Returns `(total matches, active match)`.
+    pub fn find_result(&self) -> (u32, u32) {
+        (
+            self.state.find_count.load(Relaxed),
+            self.state.find_active.load(Relaxed),
+        )
+    }
+
     pub fn navigate(&self, url: &str) -> Result<()> {
         let url = web_url(url).context("Enter a valid HTTP or HTTPS address")?;
         let frame = self
@@ -286,6 +316,22 @@ wrap_client! {
         fn request_handler(&self) -> Option<RequestHandler> { Some(TabRequests::new(self.state.clone())) }
         fn keyboard_handler(&self) -> Option<KeyboardHandler> { Some(TabKeyboard::new(self.state.clone())) }
         fn download_handler(&self) -> Option<DownloadHandler> { Some(TabDownloads::new()) }
+        fn find_handler(&self) -> Option<FindHandler> { Some(TabFind::new(self.state.clone())) }
+    }
+}
+
+wrap_find_handler! {
+    struct TabFind { state: Arc<State> }
+    impl FindHandler {
+        fn on_find_result(&self, _browser: Option<&mut Browser>, _identifier: i32, count: i32, _rect: Option<&Rect>, active: i32, _final_update: i32) {
+            // CEF reports -1 for values that did not change in an intermediate update.
+            if count >= 0 {
+                self.state.find_count.store(count as u32, Relaxed);
+            }
+            if active >= 0 {
+                self.state.find_active.store(active as u32, Relaxed);
+            }
+        }
     }
 }
 
@@ -501,9 +547,12 @@ wrap_keyboard_handler! {
             let ctrl = event.modifiers & sys::cef_event_flags_t::EVENTFLAG_CONTROL_DOWN.0 as u32 != 0;
             let alt = event.modifiers & sys::cef_event_flags_t::EVENTFLAG_ALT_DOWN.0 as u32 != 0;
             let key = event.windows_key_code;
+            // Find in page: Ctrl+F opens the bar, F3 / Shift+F3 step through matches.
+            let find = (ctrl && key == 0x46) || key == 0x72;
             if (ctrl && matches!(key, 0x09 | 0x2e | 0x4c | 0x54 | 0x57 | 0x4e | 0x48 | 0x4a | 0x50 | 0x52 | 0xbc))
                 || (alt && matches!(key, 0x25 | 0x27))
                 || matches!(key, 0x74 | 0x7a)
+                || find
             {
                 self.state.post(Event::Shortcut { key, modifiers: event.modifiers });
                 return 1;

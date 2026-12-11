@@ -146,6 +146,16 @@ impl Page {
         Ok(())
     }
 
+    pub fn find(&self, text: &str, forward: bool, next: bool) {
+        self.inner.find(text, forward, next);
+    }
+    pub fn stop_find(&self) {
+        self.inner.stop_find();
+    }
+    pub fn find_result(&self) -> (u32, u32) {
+        self.inner.find_result()
+    }
+
     pub fn print(&self) -> Result<()> {
         if let Some(host) = self.host() {
             host.print();

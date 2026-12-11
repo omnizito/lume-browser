@@ -202,6 +202,13 @@ fn english_environment(context: &WebContext) -> Result<ICoreWebView2Environment>
 }
 
 impl Page {
+    /// In-page search is only implemented for the Chromium engine.
+    pub fn find(&self, _text: &str, _forward: bool, _next: bool) {}
+    pub fn stop_find(&self) {}
+    pub fn find_result(&self) -> (u32, u32) {
+        (0, 0)
+    }
+
     pub fn focus(&self) {
         let _ = self.view.focus();
     }

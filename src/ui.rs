@@ -82,6 +82,7 @@ const ADDRESS_EDIT: usize = 1;
 const SHORTCUT_NAME_EDIT: usize = 2;
 const SHORTCUT_URL_EDIT: usize = 3;
 const SETTINGS_SEARCH_EDIT: usize = 4;
+const FIND_EDIT: usize = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum KeyCommand {
@@ -110,6 +111,9 @@ pub enum KeyCommand {
     ClearData,
     FocusContent,
     Escape,
+    Find,
+    FindNext,
+    FindPrevious,
 }
 
 pub enum Event {
@@ -120,6 +124,7 @@ pub enum Event {
     Navigate(String),
     AddressFocus(bool),
     AddressChanged,
+    FindChanged,
     PickSuggestion(usize),
     SettingsFocus,
     Resize,
@@ -173,6 +178,9 @@ fn key_command(key: u16, control: bool, alt: bool, shift: bool) -> Option<KeyCom
         (true, false, 0x4A) => Some(KeyCommand::Downloads),
         (true, false, 0x48) => Some(KeyCommand::History),
         (true, false, 0x50) => Some(KeyCommand::Print),
+        (true, false, 0x46) => Some(KeyCommand::Find),
+        (false, false, 0x72) if shift => Some(KeyCommand::FindPrevious),
+        (false, false, 0x72) => Some(KeyCommand::FindNext),
         (true, false, VK_DELETE) if shift => Some(KeyCommand::ClearData),
         (false, true, 0x46) => Some(KeyCommand::Menu),
         (false, false, VK_F11) => Some(KeyCommand::FullScreen),
@@ -246,6 +254,11 @@ struct App {
     shortcut_name: HWND,
     shortcut_url: HWND,
     settings_search: HWND,
+    find_edit: HWND,
+    /// Id of the tab whose page currently shows the find bar.
+    find_tab: Option<u64>,
+    /// `(total matches, active match)` of the current in-page search.
+    find_result: (u32, u32),
     search: SearchPreference,
     preferences: Preferences,
     shortcuts: Shortcuts,
@@ -280,7 +293,7 @@ struct App {
     #[cfg(not(feature = "embedded-chromium"))]
     engine: Option<Rc<Engine>>,
     page_corners: Option<corners::Corners>,
-    edit_positions: Cell<[[i32; 4]; 4]>,
+    edit_positions: Cell<[[i32; 4]; 5]>,
     theme: paint::Theme,
     active_address: String,
 }
@@ -303,6 +316,7 @@ impl App {
         let shortcut_url = create_edit(window, SHORTCUT_URL_EDIT, theme.normal, "URL")?;
         let settings_search =
             create_edit(window, SETTINGS_SEARCH_EDIT, theme.tab, "Search settings")?;
+        let find_edit = create_edit(window, FIND_EDIT, theme.tab, "Find in page")?;
         let preferences = Preferences::load(&directory);
         let private = std::env::args().skip(1).any(|arg| arg == "--private");
         let recent_store = Store::recent(&directory);
@@ -348,6 +362,9 @@ impl App {
             shortcut_name,
             shortcut_url,
             settings_search,
+            find_edit,
+            find_tab: None,
+            find_result: (0, 0),
             search: SearchPreference::load(&directory),
             preferences,
             shortcuts: Shortcuts::load(&directory),
@@ -363,7 +380,7 @@ impl App {
             settings_query: String::new(),
             history: Vec::new(),
             page_corners: corners::Corners::new(window),
-            edit_positions: Cell::new([[0; 4]; 4]),
+            edit_positions: Cell::new([[0; 4]; 5]),
             import_store: Store::new(&directory),
             recent_store,
             suggestion_sources: None,
@@ -406,7 +423,13 @@ impl App {
             &self.preferences.options,
             self.fullscreen && self.tabs[self.active].page.is_some(),
             self.customization_open && self.tabs[self.active].is_blank() && !self.private,
+            self.find_visible(),
         )
+    }
+
+    fn find_visible(&self) -> bool {
+        let tab = &self.tabs[self.active];
+        self.find_tab == Some(tab.id) && tab.page.is_some() && !self.fullscreen
     }
 
     fn home_shortcuts(&self) -> &[Shortcut] {
@@ -438,6 +461,7 @@ impl App {
                 layout.dialog_name,
                 layout.dialog_url,
                 search_area,
+                self.theme.find_edit_rect(layout.find_field),
             ]
             .map(|area| {
                 [
@@ -453,6 +477,7 @@ impl App {
                 self.shortcut_name,
                 self.shortcut_url,
                 self.settings_search,
+                self.find_edit,
             ]
             .into_iter()
             .zip(positions)
@@ -476,6 +501,14 @@ impl App {
             ShowWindow(
                 self.settings_search,
                 if query_visible { SW_SHOWNA } else { SW_HIDE },
+            );
+            ShowWindow(
+                self.find_edit,
+                if self.find_visible() {
+                    SW_SHOWNA
+                } else {
+                    SW_HIDE
+                },
             );
             for field in [self.shortcut_name, self.shortcut_url] {
                 ShowWindow(
@@ -818,6 +851,7 @@ impl App {
 
     fn switch(&mut self, index: usize) {
         if self.active != index {
+            self.end_find();
             self.leave_active();
             let previous = self.active;
             self.active = index;
@@ -919,6 +953,7 @@ impl App {
             return;
         }
         if index == self.active {
+            self.end_find();
             self.editing_shortcut = false;
             let previous = self.tabs.remove(index);
             self.active = self.active.min(self.tabs.len() - 1);
@@ -1000,6 +1035,7 @@ impl App {
                 self.event(self::Event::Open(url))?;
             }
         }
+        self.poll_find();
         let active = self.tabs[self.active].id;
         let events: Vec<_> = self
             .tabs
@@ -1161,6 +1197,9 @@ impl App {
                     page.print()?;
                 }
             }
+            KeyCommand::Find => self.open_find(),
+            KeyCommand::FindNext => self.find_step(true),
+            KeyCommand::FindPrevious => self.find_step(false),
             KeyCommand::NewWindow => self.new_window(self.private)?,
             KeyCommand::PrivateWindow => self.new_window(true)?,
             KeyCommand::History => {
@@ -1216,6 +1255,10 @@ impl App {
                 });
             },
             KeyCommand::Escape => {
+                if self.find_visible() && unsafe { GetFocus() == self.find_edit } {
+                    self.close_find();
+                    return Ok(());
+                }
                 if self.finish_address_action().is_some() {
                     self.update_address(true);
                     return Ok(());
@@ -1236,6 +1279,99 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// Shows the find bar for the active page and focuses its field.
+    fn open_find(&mut self) {
+        let tab = &self.tabs[self.active];
+        if tab.page.is_none() || self.fullscreen {
+            return;
+        }
+        let id = tab.id;
+        let reopening = self.find_tab != Some(id);
+        if reopening {
+            self.end_find();
+            self.find_tab = Some(id);
+        }
+        self.dismiss_suggestions();
+        self.resize();
+        unsafe {
+            SetFocus(self.find_edit);
+            SendMessageW(self.find_edit, EM_SETSEL, 0, -1);
+        }
+        if !window_text(self.find_edit).is_empty() {
+            self.find_changed();
+        }
+    }
+
+    /// Clears the highlights and forgets the find bar state without touching layout or focus.
+    fn end_find(&mut self) {
+        if self.find_tab.take().is_some() {
+            for tab in &self.tabs {
+                for page in [tab.page.as_ref(), tab.split.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    page.stop_find();
+                }
+            }
+            self.find_result = (0, 0);
+            unsafe { ShowWindow(self.find_edit, SW_HIDE) };
+        }
+    }
+
+    fn close_find(&mut self) {
+        if self.find_tab.is_some() {
+            self.end_find();
+            self.resize();
+            self.focus_content();
+        }
+    }
+
+    /// The query text changed: restart the search from the first match.
+    fn find_changed(&mut self) {
+        if !self.find_visible() {
+            return;
+        }
+        let text = window_text(self.find_edit);
+        if let Some(page) = &self.tabs[self.active].page {
+            if text.is_empty() {
+                page.stop_find();
+            } else {
+                page.find(&text, true, false);
+            }
+        }
+        self.find_result = (0, 0);
+        self.repaint();
+    }
+
+    fn find_step(&mut self, forward: bool) {
+        if !self.find_visible() {
+            if self.tabs[self.active].page.is_some() {
+                self.open_find();
+            }
+            return;
+        }
+        let text = window_text(self.find_edit);
+        if !text.is_empty()
+            && let Some(page) = &self.tabs[self.active].page
+        {
+            page.find(&text, forward, true);
+        }
+    }
+
+    /// Mirrors the match counter reported by Chromium into the find bar.
+    fn poll_find(&mut self) {
+        if !self.find_visible() {
+            return;
+        }
+        if let Some(page) = &self.tabs[self.active].page {
+            let result = page.find_result();
+            if result != self.find_result {
+                self.find_result = result;
+                unsafe { InvalidateRect(self.window, &self.layout().find, 0) };
+            }
+        }
     }
 
     fn submit(&mut self, input: String) -> Result<()> {
@@ -2045,6 +2181,10 @@ impl App {
                 self.suggest_address();
                 Ok(())
             }
+            Event::FindChanged => {
+                self.find_changed();
+                Ok(())
+            }
             Event::PickSuggestion(index) => {
                 if unsafe { GetFocus() == self.address }
                     && let Some((kind, url)) = self.suggestions.target(Some(index))
@@ -2061,6 +2201,24 @@ impl App {
         let layout = self.layout();
         if layout.fullscreen {
             return Ok(());
+        }
+        if self.find_visible() {
+            for (area, command) in [
+                (layout.find_next, KeyCommand::FindNext),
+                (layout.find_prev, KeyCommand::FindPrevious),
+            ] {
+                if paint::inside(area, x, y) {
+                    return self.key(command);
+                }
+            }
+            if paint::inside(layout.find_close, x, y) {
+                self.close_find();
+                return Ok(());
+            }
+            if paint::inside(layout.find_field, x, y) {
+                unsafe { SetFocus(self.find_edit) };
+                return Ok(());
+            }
         }
         for (area, command) in [
             (layout.back, KeyCommand::Back),
@@ -2372,6 +2530,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             post(hwnd, Event::SettingsQuery);
             return 0;
         }
+        if message == WM_COMMAND
+            && wp as u16 as usize == FIND_EDIT
+            && (wp >> 16) as u16 == EN_CHANGE as u16
+        {
+            post(hwnd, Event::FindChanged);
+            return 0;
+        }
         if message == WM_TIMER && wp == DEFERRED_EVENTS_TIMER {
             KillTimer(hwnd, DEFERRED_EVENTS_TIMER);
             PostMessageW(hwnd, APP_EVENT, 0, 0);
@@ -2382,13 +2547,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             let id = GetDlgCtrlID(control) as usize;
             if matches!(
                 id,
-                ADDRESS_EDIT | SETTINGS_SEARCH_EDIT | SHORTCUT_NAME_EDIT | SHORTCUT_URL_EDIT
+                ADDRESS_EDIT
+                    | SETTINGS_SEARCH_EDIT
+                    | SHORTCUT_NAME_EDIT
+                    | SHORTCUT_URL_EDIT
+                    | FIND_EDIT
             ) {
                 // Edit controls also request their color synchronously during MoveWindow and SetFocus.
                 return paint::edit_color(
                     wp as HDC,
                     hwnd,
-                    id == SETTINGS_SEARCH_EDIT,
+                    matches!(id, SETTINGS_SEARCH_EDIT | FIND_EDIT),
                     id == ADDRESS_EDIT,
                     id == ADDRESS_EDIT && GetFocus() == control,
                 ) as isize;
@@ -2598,7 +2767,7 @@ unsafe extern "system" fn address_proc(
             let brush = paint::edit_color(
                 dc,
                 parent,
-                id == SETTINGS_SEARCH_EDIT,
+                matches!(id, SETTINGS_SEARCH_EDIT | FIND_EDIT),
                 id == ADDRESS_EDIT,
                 id == ADDRESS_EDIT && GetFocus() == hwnd,
             );
@@ -2609,6 +2778,11 @@ unsafe extern "system" fn address_proc(
             let command = match wp as u16 {
                 VK_DOWN if id == ADDRESS_EDIT => Some(KeyCommand::NextSuggestion),
                 VK_UP if id == ADDRESS_EDIT => Some(KeyCommand::PreviousSuggestion),
+                VK_RETURN if id == FIND_EDIT => Some(if GetKeyState(i32::from(VK_SHIFT)) < 0 {
+                    KeyCommand::FindPrevious
+                } else {
+                    KeyCommand::FindNext
+                }),
                 VK_RETURN => Some(match id {
                     ADDRESS_EDIT => KeyCommand::Go,
                     SETTINGS_SEARCH_EDIT => KeyCommand::SearchSettings,
@@ -2620,7 +2794,7 @@ unsafe extern "system" fn address_proc(
                     return 0;
                 }
                 VK_TAB => shortcut(wp as u32).or(Some(match id {
-                    ADDRESS_EDIT => KeyCommand::FocusContent,
+                    ADDRESS_EDIT | FIND_EDIT => KeyCommand::FocusContent,
                     SETTINGS_SEARCH_EDIT => KeyCommand::Address,
                     _ => KeyCommand::NextShortcutField,
                 })),
@@ -2631,7 +2805,7 @@ unsafe extern "system" fn address_proc(
                 return 0;
             }
         }
-        if message == WM_CHAR && matches!(wp, 13 | 27 | 1 | 9 | 12 | 18 | 20 | 23) {
+        if message == WM_CHAR && matches!(wp, 13 | 27 | 1 | 6 | 9 | 12 | 18 | 20 | 23) {
             return 0;
         }
         if id == ADDRESS_EDIT && matches!(message, WM_SETFOCUS | WM_KILLFOCUS) {

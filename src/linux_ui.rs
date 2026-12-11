@@ -36,6 +36,9 @@ mod customize_view;
 #[path = "linux_drag.rs"]
 mod drag;
 #[cfg(feature = "embedded-chromium")]
+#[path = "linux_find.rs"]
+mod find_bar;
+#[cfg(feature = "embedded-chromium")]
 #[path = "linux_memory.rs"]
 mod memory_panel;
 #[path = "linux_spaces.rs"]
@@ -228,6 +231,8 @@ struct Browser {
     data: PathBuf,
     private: bool,
     active_tab: RefCell<Option<Rc<Tab>>>,
+    #[cfg(feature = "embedded-chromium")]
+    find: find_bar::FindBar,
 }
 
 fn site_pixbuf(png: &[u8]) -> Option<gtk::gdk_pixbuf::Pixbuf> {
@@ -371,6 +376,10 @@ impl Browser {
         notebook.set_action_widget(&header_actions, gtk::PackType::End);
         root.pack_start(&toolbar, false, false, 0);
         root.pack_start(&notebook, true, true, 0);
+        #[cfg(feature = "embedded-chromium")]
+        let find = find_bar::FindBar::new();
+        #[cfg(feature = "embedded-chromium")]
+        root.pack_start(&find.bar, false, false, 0);
         window.add(&root);
         let browser = Rc::new(Self {
             window,
@@ -416,6 +425,8 @@ impl Browser {
             data: data.to_owned(),
             private,
             active_tab: RefCell::default(),
+            #[cfg(feature = "embedded-chromium")]
+            find,
         });
 
         let popover = gtk::Popover::new(Some(&menu));
@@ -546,6 +557,7 @@ impl Browser {
                 browser.poll_chromium();
                 glib::ControlFlow::Continue
             });
+            browser.connect_find();
         }
         browser.apply_appearance();
         if !private {
@@ -632,6 +644,8 @@ impl Browser {
         self.notebook.connect_switch_page(move |_, _, index| {
             if let Some(this) = this.upgrade() {
                 this.dismiss_suggestions();
+                #[cfg(feature = "embedded-chromium")]
+                this.end_find();
                 if this.switching_workspace.get() {
                     return;
                 }
@@ -721,6 +735,10 @@ impl Browser {
                 return glib::Propagation::Stop;
             }
             match (ctrl, event.keyval()) {
+                #[cfg(feature = "embedded-chromium")]
+                (true, key::f) => this.open_find(),
+                #[cfg(feature = "embedded-chromium")]
+                (false, key::F3) => this.find_step(!shift),
                 (true, key::l) => this.focus_address(),
                 (true, key::t) => {
                     this.add_tab(false);
@@ -1372,6 +1390,7 @@ impl Browser {
                 self.navigate(&url);
             }
         }
+        self.poll_find();
         let tabs = self.tabs.borrow().clone();
         for tab in tabs {
             self.poll_split(&tab);
@@ -1406,6 +1425,8 @@ impl Browser {
                         let control = modifiers & Flags::EVENTFLAG_CONTROL_DOWN.0 as u32 != 0;
                         let shift = modifiers & Flags::EVENTFLAG_SHIFT_DOWN.0 as u32 != 0;
                         match (control, key) {
+                            (true, 0x46) => self.open_find(),
+                            (false, 0x72) => self.find_step(!shift),
                             (true, 0x4c) => self.focus_address(),
                             (true, 0x54) => {
                                 self.add_tab(false);

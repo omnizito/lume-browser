@@ -23,6 +23,9 @@ window.popup treeview.view { background-color: #3a3c3c; color: #edf0f0; font-fam
 window.popup treeview.view:selected { background-color: #454a50; color: #f5f6ff; }
 .lume .address:not(.loading) progress { background: transparent; border: 0; box-shadow: none; min-width: 0; }
 .lume .shield { color: #ffe193; }
+.lume .find-bar { padding: 6px 12px; background: #1e2020; border-top: 1px solid #343838; }
+.lume .find-bar button { padding: 2px 6px; }
+.lume .find-count { color: #a9aeae; font-size: 13px; margin: 0 6px; }
 .lume .tabs, .lume .tabs > header { background: #1e2020; border-color: #343838; }
 .lume .tabs > stack { background: #1e2020; color: #ebeeee; }
 .lume .tabs > stack overlay > box { background-color: #252727; }

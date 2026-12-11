@@ -244,6 +244,8 @@ impl Browser {
                     let control = modifiers & Flags::EVENTFLAG_CONTROL_DOWN.0 as u32 != 0;
                     let shift = modifiers & Flags::EVENTFLAG_SHIFT_DOWN.0 as u32 != 0;
                     match (control, key) {
+                        (true, 0x46) => self.open_find(),
+                        (false, 0x72) => self.find_step(!shift),
                         (true, 0x4c) => self.focus_address(),
                         (true, 0x54) => {
                             self.add_tab(false);

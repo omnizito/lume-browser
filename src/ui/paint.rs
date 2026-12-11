@@ -1,7 +1,7 @@
 use super::{
     App, Tab, branding,
     glyph::{self, Glyph},
-    settings, wide,
+    settings, wide, window_text,
 };
 use crate::preferences::{BrowserLayout, Options, Switch};
 use windows_sys::Win32::{
@@ -268,6 +268,12 @@ pub(super) struct Layout {
     pub dialog_url: RECT,
     pub dialog_cancel: RECT,
     pub dialog_ok: RECT,
+    /// Strip under the page that holds the find controls; empty while the bar is closed.
+    pub find: RECT,
+    pub find_field: RECT,
+    pub find_prev: RECT,
+    pub find_next: RECT,
+    pub find_close: RECT,
 }
 
 impl Layout {
@@ -299,6 +305,7 @@ impl Layout {
         options: &Options,
         fullscreen: bool,
         customization_open: bool,
+        find_open: bool,
     ) -> Self {
         let s = |value| value * dpi / 96;
         let mut client = RECT::default();
@@ -423,12 +430,32 @@ impl Layout {
         let (dx, dy) = center(body);
         let dialog_half = ((body.right - body.left - s(24)) / 2).clamp(0, s(200));
         let dialog = rect(dx - dialog_half, dy - s(111), dx + dialog_half, dy + s(111));
+        let mut content = inset(body, 1);
+        let (mut find, mut find_field, mut find_prev, mut find_next, mut find_close) =
+            Default::default();
+        if find_open {
+            let top = (body.bottom - s(44)).max(body.top);
+            find = rect(body.left, top, body.right, body.bottom);
+            content.bottom = top;
+            let (y0, y1) = (top + s(7), body.bottom - s(7));
+            let left = body.left + s(14);
+            let width = (body.right - body.left - s(14 + 3 * 30 + 24)).clamp(s(80), s(320));
+            find_field = rect(left, y0, left + width, y1);
+            find_prev = rect(find_field.right + s(8), y0, find_field.right + s(38), y1);
+            find_next = rect(find_prev.right, y0, find_prev.right + s(30), y1);
+            find_close = rect(find_next.right, y0, find_next.right + s(30), y1);
+        }
         Self {
             client,
             body,
             home,
             customization,
-            content: inset(body, 1),
+            content,
+            find,
+            find_field,
+            find_prev,
+            find_next,
+            find_close,
             caption,
             tabs,
             shortcuts,
@@ -608,6 +635,48 @@ impl Theme {
         self.edit_rect(field, 40, 12, self.tab_line_height)
     }
 
+    /// Leaves room on the right of the find field for the match counter.
+    pub(super) fn find_edit_rect(&self, field: RECT) -> RECT {
+        self.edit_rect(field, 14, 82, self.tab_line_height)
+    }
+
+    fn find_bar(&self, dc: HDC, app: &App, layout: &Layout) {
+        let s = |value| self.s(value);
+        let field = layout.find_field;
+        rounded(dc, field, s(18), settings::SEARCH_FIELD, LINE);
+        let query = !window_text(app.find_edit).is_empty();
+        let (total, active) = app.find_result;
+        let status = if !query {
+            String::new()
+        } else if total == 0 {
+            "No results".to_string()
+        } else if active == 0 {
+            format!("{total} matches")
+        } else {
+            format!("{active}/{total}")
+        };
+        self.text(
+            dc,
+            &status,
+            rect(
+                field.right - s(80),
+                field.top,
+                field.right - s(12),
+                field.bottom,
+            ),
+            MUTED,
+            self.tab,
+            DT_RIGHT,
+        );
+        let tint = if query && total > 0 { TEXT } else { MUTED };
+        let (x, y) = center(layout.find_prev);
+        self.icon(dc, x, y, &[(-4, 2), (0, -2), (4, 2)], tint);
+        let (x, y) = center(layout.find_next);
+        self.icon(dc, x, y, &[(-4, -2), (0, 2), (4, -2)], tint);
+        let (x, y) = center(layout.find_close);
+        self.cross(dc, x, y, 3, MUTED);
+    }
+
     fn edit_rect(&self, field: RECT, left: i32, right: i32, font_height: i32) -> RECT {
         let field_height = (field.bottom - field.top).max(0);
         let line_height = font_height.min(field_height);
@@ -737,6 +806,9 @@ impl Theme {
         self.plus(dc, center(layout.add), MUTED);
         self.window_controls(dc, app, layout);
         self.toolbar(dc, app, layout, tab);
+        if layout.find.bottom > layout.find.top {
+            self.find_bar(dc, app, layout);
+        }
         if tab.settings {
             settings::View::new(app, layout.body).draw(dc, app);
         } else if tab.is_blank() {
