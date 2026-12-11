@@ -33,14 +33,16 @@ use crate::{
 #[path = "linux_customize.rs"]
 mod customize_view;
 #[cfg(feature = "embedded-chromium")]
-#[path = "linux_drag.rs"]
-mod drag;
-#[cfg(feature = "embedded-chromium")]
 #[path = "linux_downloads.rs"]
 mod downloads_panel;
 #[cfg(feature = "embedded-chromium")]
+#[path = "linux_drag.rs"]
+mod drag;
+#[cfg(feature = "embedded-chromium")]
 #[path = "linux_find.rs"]
 mod find_bar;
+#[path = "linux_history.rs"]
+mod history_view;
 #[cfg(feature = "embedded-chromium")]
 #[path = "linux_memory.rs"]
 mod memory_panel;
@@ -187,7 +189,9 @@ struct Tab {
     ready: Cell<bool>,
     address_draft: RefCell<String>,
     last_visit: RefCell<String>,
+    /// An internal page: settings, or history when `history` is set.
     settings: bool,
+    history: bool,
     protection: Cell<bool>,
     blocked: Cell<u32>,
 }
@@ -668,6 +672,14 @@ impl Browser {
                 {
                     this.rebuild_home(tab);
                 }
+                if this
+                    .active_tab
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|tab| tab.history)
+                {
+                    this.refresh_history_tab();
+                }
                 this.update(index as usize, true);
                 this.queue_saved_tab(index);
             }
@@ -784,11 +796,26 @@ impl Browser {
         settings: bool,
         saved: Option<crate::workspaces::SavedTab>,
     ) -> Rc<Tab> {
+        self.build_tab(settings, false, saved)
+    }
+
+    fn build_tab(
+        self: &Rc<Self>,
+        settings: bool,
+        history: bool,
+        saved: Option<crate::workspaces::SavedTab>,
+    ) -> Rc<Tab> {
         let title = saved
             .as_ref()
             .map(|saved| saved.title.as_str())
             .filter(|title| !title.is_empty())
-            .unwrap_or(if settings { "Settings" } else { "New tab" });
+            .unwrap_or(if history {
+                "History"
+            } else if settings {
+                "Settings"
+            } else {
+                "New tab"
+            });
         let label = gtk::Label::new(Some(title));
         label.set_max_width_chars(23);
         label.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -866,6 +893,7 @@ impl Browser {
             address_draft: RefCell::default(),
             last_visit: RefCell::default(),
             settings,
+            history,
             protection: Cell::new(self.preferences.borrow().options.enabled(Switch::Blocking)),
             blocked: Cell::new(0),
         });
@@ -880,7 +908,9 @@ impl Browser {
                 this.close_tab(&tab);
             }
         });
-        if settings {
+        if history {
+            self.history_page(&tab);
+        } else if settings {
             self.settings_page(&tab);
         } else {
             self.home_page(&tab);
@@ -1221,9 +1251,10 @@ impl Browser {
     }
 
     fn submit(self: &Rc<Self>, input: &str) {
-        if input.trim().trim_end_matches('/') == "lume://settings" {
-            self.open_settings();
-            return;
+        match input.trim().trim_end_matches('/') {
+            "lume://settings" => return self.open_settings(),
+            crate::history::PAGE_URL => return self.open_history(),
+            _ => {}
         }
         let target = interpret_address(input, self.search.borrow().engine);
         if let Some(target) = target {
@@ -1498,7 +1529,9 @@ impl Browser {
         let view = view.as_deref();
         let options = &self.preferences.borrow().options;
         if !self.address.has_focus() || force {
-            let uri = if tab.settings {
+            let uri = if tab.history {
+                crate::history::PAGE_URL.into()
+            } else if tab.settings {
                 "lume://settings".into()
             } else if let Some(uri) = view.and_then(|view| view.uri()) {
                 if !self.address.has_focus() && options.enabled(Switch::MinimalAddress) {
@@ -1583,7 +1616,11 @@ impl Browser {
     }
 
     fn open_settings(self: &Rc<Self>) {
-        let index = self.tabs.borrow().iter().position(|tab| tab.settings);
+        let index = self
+            .tabs
+            .borrow()
+            .iter()
+            .position(|tab| tab.settings && !tab.history);
         if let Some(index) = index {
             self.notebook.set_current_page(Some(index as u32));
         } else {
@@ -1992,6 +2029,7 @@ impl Browser {
         }
         self.dismiss_suggestions();
         self.rebuild_homes();
+        self.refresh_history_tab();
         #[cfg(not(feature = "embedded-chromium"))]
         if let Some(manager) = self.context.website_data_manager() {
             manager.clear(
@@ -2041,8 +2079,8 @@ impl Browser {
     }
 
     fn show_history(self: &Rc<Self>) -> Result<()> {
-        let entries = self.history.borrow().iter().rev().cloned().collect();
-        self.show_entries("Session history", entries, false)
+        self.open_history();
+        Ok(())
     }
 
     fn save_options(&self, next: Options) -> Result<()> {
@@ -2127,7 +2165,7 @@ impl Browser {
     fn reset_settings(self: &Rc<Self>) -> Result<()> {
         self.search.borrow_mut().set(SearchEngine::default())?;
         self.save_options(Options::default())?;
-        if let Some(tab) = self.current().filter(|tab| tab.settings) {
+        if let Some(tab) = self.current().filter(|tab| tab.settings && !tab.history) {
             for child in tab.page.children() {
                 tab.page.remove(&child);
             }

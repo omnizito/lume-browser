@@ -121,6 +121,9 @@ pub struct Collections {
     pub history: Vec<Entry>,
 }
 
+/// Visits Lume keeps, one per address, for the history page and address suggestions.
+const HISTORY_LIMIT: usize = 1000;
+
 pub struct Store(PathBuf);
 
 impl Store {
@@ -132,21 +135,24 @@ impl Store {
         Self(directory.join("recent-history.json"))
     }
 
-    pub fn record_visit(&self, url: &str, title: &str) -> Result<()> {
+    /// Records a visit and returns the saved history, or `None` for an address that is not a web page.
+    pub fn record_visit(&self, url: &str, title: &str) -> Result<Option<Collections>> {
         let visited = std::time::UNIX_EPOCH.elapsed()?.as_micros() as i64;
         if let Some(mut entry) = Entry::new(url, title, "", visited) {
-            self.update(|saved| {
-                entry.visit_count = saved
-                    .history
-                    .iter()
-                    .find(|previous| previous.url == entry.url)
-                    .map_or(1, |previous| previous.visit_count.max(1).saturating_add(1));
-                saved.history.retain(|previous| previous.url != entry.url);
-                saved.history.insert(0, entry);
-                saved.history.truncate(250);
-            })?;
+            return self
+                .update(|saved| {
+                    entry.visit_count = saved
+                        .history
+                        .iter()
+                        .find(|previous| previous.url == entry.url)
+                        .map_or(1, |previous| previous.visit_count.max(1).saturating_add(1));
+                    saved.history.retain(|previous| previous.url != entry.url);
+                    saved.history.insert(0, entry);
+                    saved.history.truncate(HISTORY_LIMIT);
+                })
+                .map(|(saved, ())| Some(saved));
         }
-        Ok(())
+        Ok(None)
     }
 
     #[cfg(windows)]

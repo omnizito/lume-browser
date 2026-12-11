@@ -56,7 +56,8 @@ impl Browser {
             let version = chromium::downloads_version();
             if shown.replace(version) != version {
                 let entries = chromium::downloads();
-                clear.set_sensitive(entries.iter().any(DownloadEntry::finished));                fill_downloads(&browser, &list, &entries);
+                clear.set_sensitive(entries.iter().any(DownloadEntry::finished));
+                fill_downloads(&browser, &list, &entries);
             }
             glib::ControlFlow::Continue
         };

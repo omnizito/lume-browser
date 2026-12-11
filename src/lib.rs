@@ -11,6 +11,7 @@ mod chromium_linux;
 #[cfg(all(windows, feature = "embedded-chromium"))]
 mod chromium_windows;
 mod customize;
+mod history;
 mod icon_paths;
 mod import_data;
 #[cfg(feature = "embedded-chromium")]

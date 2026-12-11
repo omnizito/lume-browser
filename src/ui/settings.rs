@@ -98,6 +98,9 @@ impl Section {
         if address.eq_ignore_ascii_case(super::SETTINGS_URL) {
             return Some(Self::Appearance);
         }
+        if address.eq_ignore_ascii_case(crate::history::PAGE_URL) {
+            return Some(Self::History);
+        }
         let path = address.strip_prefix("lume://settings/")?;
         Self::NAV
             .into_iter()
@@ -132,6 +135,7 @@ pub(super) enum Action {
     DefaultApps,
     Reset,
     OpenHistory(usize),
+    OpenSaved(usize),
     Import,
     ImportSource,
     ImportItem(Item),
@@ -194,7 +198,16 @@ impl Tile {
     }
 }
 
-struct Group(&'static str, Vec<Tile>);
+/// Visits listed at most on the history page; searching reaches older ones.
+const HISTORY_LIMIT: usize = 500;
+
+struct Group(std::borrow::Cow<'static, str>, Vec<Tile>);
+
+impl Group {
+    fn new(label: impl Into<std::borrow::Cow<'static, str>>, tiles: Vec<Tile>) -> Self {
+        Self(label.into(), tiles)
+    }
+}
 
 fn groups(app: &App) -> Vec<Group> {
     use Control::*;
@@ -204,7 +217,7 @@ fn groups(app: &App) -> Vec<Group> {
     let link = Tile::link;
     match active {
         Appearance => vec![
-            Group(
+            Group::new(
                 "Layout",
                 vec![
                     Tile::new("", "", Layouts),
@@ -221,7 +234,7 @@ fn groups(app: &App) -> Vec<Group> {
                     ),
                 ],
             ),
-            Group(
+            Group::new(
                 "Appearance",
                 vec![
                     Tile::toggle(
@@ -234,7 +247,7 @@ fn groups(app: &App) -> Vec<Group> {
             ),
         ],
         Search => vec![
-            Group(
+            Group::new(
                 "Search engine",
                 vec![
                     Tile::new(
@@ -250,7 +263,7 @@ fn groups(app: &App) -> Vec<Group> {
                     ),
                 ],
             ),
-            Group(
+            Group::new(
                 "Address bar",
                 vec![Tile::toggle(
                     "Simplify the address bar URL",
@@ -259,7 +272,7 @@ fn groups(app: &App) -> Vec<Group> {
                 )],
             ),
         ],
-        Engines => vec![Group(
+        Engines => vec![Group::new(
             "Search engines",
             crate::search::SearchEngine::ALL
                 .into_iter()
@@ -274,7 +287,7 @@ fn groups(app: &App) -> Vec<Group> {
                 })
                 .collect(),
         )],
-        Privacy => vec![Group(
+        Privacy => vec![Group::new(
             "Privacy and security",
             vec![
                 link(
@@ -290,7 +303,7 @@ fn groups(app: &App) -> Vec<Group> {
                 ),
             ],
         )],
-        Performance => vec![Group(
+        Performance => vec![Group::new(
             "Memory",
             vec![
                 #[cfg(feature = "embedded-chromium")]
@@ -306,7 +319,7 @@ fn groups(app: &App) -> Vec<Group> {
                 ),
             ],
         )],
-        Downloads => vec![Group(
+        Downloads => vec![Group::new(
             "Downloads",
             vec![Tile::new(
                 "Location",
@@ -340,7 +353,7 @@ fn groups(app: &App) -> Vec<Group> {
                     ),
                 ]);
             }
-            vec![Group("Profiles", rows)]
+            vec![Group::new("Profiles", rows)]
         }
         Import => {
             let Some(source) = app
@@ -348,7 +361,7 @@ fn groups(app: &App) -> Vec<Group> {
                 .get(app.import_source)
                 .filter(|_| !app.private)
             else {
-                return vec![Group(
+                return vec![Group::new(
                     "Import browser data",
                     vec![text("Open a regular window to import browser data.", "")],
                 )];
@@ -374,14 +387,14 @@ fn groups(app: &App) -> Vec<Group> {
                 )])
                 .collect();
             vec![
-                Group(
+                Group::new(
                     "Import from",
                     vec![Tile::new(&source.label, "", ImportSource)],
                 ),
-                Group("Select items to import", rows),
+                Group::new("Select items to import", rows),
             ]
         }
-        DefaultBrowser => vec![Group(
+        DefaultBrowser => vec![Group::new(
             "Default browser",
             vec![Tile::new(
                 "Default apps",
@@ -389,7 +402,7 @@ fn groups(app: &App) -> Vec<Group> {
                 Button("Open", Action::DefaultApps),
             )],
         )],
-        Startup => vec![Group(
+        Startup => vec![Group::new(
             "On startup",
             vec![
                 text(
@@ -399,11 +412,11 @@ fn groups(app: &App) -> Vec<Group> {
                 Tile::toggle("Show shortcuts", "", Switch::Shortcuts),
             ],
         )],
-        Languages => vec![Group(
+        Languages => vec![Group::new(
             "Languages",
             vec![text("English (United States)", "Lume interface language")],
         )],
-        Accessibility => vec![Group(
+        Accessibility => vec![Group::new(
             "Accessibility",
             vec![link(
                 "Appearance",
@@ -412,7 +425,7 @@ fn groups(app: &App) -> Vec<Group> {
                 Action::Section(Appearance),
             )],
         )],
-        System => vec![Group(
+        System => vec![Group::new(
             "System",
             vec![
                 text(
@@ -427,7 +440,7 @@ fn groups(app: &App) -> Vec<Group> {
                 Tile::toggle("Memory saver", "", Switch::SaveMemory),
             ],
         )],
-        Reset => vec![Group(
+        Reset => vec![Group::new(
             "Reset settings",
             vec![Tile::new(
                 "Restore default settings",
@@ -435,7 +448,7 @@ fn groups(app: &App) -> Vec<Group> {
                 Button("Reset", Action::Reset),
             )],
         )],
-        Extensions => vec![Group(
+        Extensions => vec![Group::new(
             "Extensions",
             vec![link(
                 "Ad and tracker blocking",
@@ -444,7 +457,7 @@ fn groups(app: &App) -> Vec<Group> {
                 Action::Section(Privacy),
             )],
         )],
-        About => vec![Group(
+        About => vec![Group::new(
             "About Lume",
             vec![
                 text("Lume", "Native Rust browser for Windows"),
@@ -452,6 +465,63 @@ fn groups(app: &App) -> Vec<Group> {
                 text("Ad blocking", "adblock-rust, EasyList, and EasyPrivacy"),
             ],
         )],
+        History if !app.private => {
+            let mut groups = vec![Group::new(
+                "History",
+                vec![
+                    Tile::new(
+                        "Clear browsing data",
+                        "History, cookies, and site data",
+                        Button("Clear", Action::ClearData),
+                    ),
+                    link(
+                        "Imported history",
+                        "",
+                        Glyph::History,
+                        Action::Section(ImportedHistory),
+                    ),
+                ],
+            )];
+            let mut shown = 0;
+            for day in crate::history::days(&app.saved_history, &app.settings_query) {
+                let tiles: Vec<_> = day
+                    .visits
+                    .iter()
+                    .take(HISTORY_LIMIT.saturating_sub(shown))
+                    .filter_map(|visit| {
+                        let index = app
+                            .saved_history
+                            .iter()
+                            .position(|entry| std::ptr::eq(entry, visit.entry))?;
+                        Some(Tile::link(
+                            &visit.entry.name,
+                            format!("{}  ·  {}", visit.time, visit.entry.url),
+                            Glyph::Globe,
+                            Action::OpenSaved(index),
+                        ))
+                    })
+                    .collect();
+                shown += tiles.len();
+                if !tiles.is_empty() {
+                    groups.push(Group::new(day.label, tiles));
+                }
+            }
+            if shown == 0 {
+                groups.push(Group::new(
+                    if app.settings_query.trim().is_empty() {
+                        "Recent visits"
+                    } else {
+                        "Search results"
+                    },
+                    vec![if app.settings_query.trim().is_empty() {
+                        text("No history yet", "Pages you visit appear here")
+                    } else {
+                        text("No results", "Try a different search")
+                    }],
+                ));
+            }
+            groups
+        }
         History => {
             let mut entries = if app.history.is_empty() {
                 vec![text(
@@ -484,7 +554,7 @@ fn groups(app: &App) -> Vec<Group> {
                     ),
                 );
             }
-            vec![Group("History", entries)]
+            vec![Group::new("History", entries)]
         }
         ImportedBookmarks | ImportedHistory => {
             const PAGE_SIZE: usize = 100;
@@ -495,7 +565,10 @@ fn groups(app: &App) -> Vec<Group> {
                 &app.imported.history
             };
             if app.private || entries.is_empty() {
-                return vec![Group(active.title(), vec![text("No imported entries", "")])];
+                return vec![Group::new(
+                    active.title(),
+                    vec![text("No imported entries", "")],
+                )];
             }
             let page = app.import_page.min((entries.len() - 1) / PAGE_SIZE);
             let start = page * PAGE_SIZE;
@@ -528,7 +601,10 @@ fn groups(app: &App) -> Vec<Group> {
                     )
                 })
                 .collect();
-            vec![Group(active.title(), controls), Group("Entries", items)]
+            vec![
+                Group::new(active.title(), controls),
+                Group::new("Entries", items),
+            ]
         }
     }
 }
@@ -595,7 +671,7 @@ impl View {
             })
             .collect();
         let query = app.settings_query.trim().to_lowercase();
-        let groups = if query.is_empty() {
+        let groups = if query.is_empty() || app.settings_section == Section::History {
             groups(app)
         } else {
             let mut matches: Vec<_> = Section::NAV
@@ -624,7 +700,7 @@ impl View {
                     ),
                 );
             }
-            vec![Group(
+            vec![Group::new(
                 "Search results",
                 if matches.is_empty() {
                     vec![Tile::new(
@@ -784,7 +860,11 @@ impl View {
         let theme = &app.theme;
         theme.text(
             dc,
-            "Settings",
+            if app.settings_section == Section::History {
+                "History"
+            } else {
+                "Settings"
+            },
             self.title,
             TEXT,
             theme.settings_title,
@@ -808,7 +888,11 @@ impl View {
         if app.settings_query.is_empty() {
             theme.text(
                 dc,
-                "Search settings",
+                if app.settings_section == Section::History {
+                    "Search history"
+                } else {
+                    "Search settings"
+                },
                 self.edit,
                 SUBTEXT,
                 theme.tab,
@@ -908,7 +992,7 @@ impl View {
     fn draw_group(&self, dc: HDC, app: &App, group: &Group, heading: RECT, card: RECT) {
         let s = |n| self.s(n);
         let theme = &app.theme;
-        theme.text(dc, group.0, heading, TEXT, theme.tab, DT_LEFT);
+        theme.text(dc, &group.0, heading, TEXT, theme.tab, DT_LEFT);
         rounded(dc, card, s(17), CARD, 0x00161616);
         let mut top = card.top;
         for (index, row) in group.1.iter().enumerate() {

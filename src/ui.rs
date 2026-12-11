@@ -279,6 +279,8 @@ struct App {
     history: Vec<HistoryEntry>,
     import_store: Store,
     recent_store: Store,
+    /// Lume's saved visits, newest first, as the history page lists them.
+    saved_history: Vec<import_data::Entry>,
     suggestion_sources: Option<crate::address_suggestions::Sources>,
     inline_address: crate::address_suggestions::InlineEdit,
     suggestions: suggestions::Panel,
@@ -386,6 +388,14 @@ impl App {
             page_corners: corners::Corners::new(window),
             edit_positions: Cell::new([[0; 4]; 5]),
             import_store: Store::new(&directory),
+            saved_history: if private {
+                Vec::new()
+            } else {
+                recent_store
+                    .load()
+                    .map(|saved| saved.history)
+                    .unwrap_or_default()
+            },
             recent_store,
             suggestion_sources: None,
             inline_address: crate::address_suggestions::InlineEdit::default(),
@@ -1119,10 +1129,21 @@ impl App {
                         if last.name != tab.title {
                             last.name.clone_from(&tab.title);
                             let _ = self.recent_store.rename_visit(&tab.url, &tab.title);
+                            if let Some(saved) = self
+                                .saved_history
+                                .iter_mut()
+                                .find(|entry| entry.url == tab.url)
+                            {
+                                saved.name.clone_from(&tab.title);
+                            }
                         }
                     } else {
-                        recorded_visit =
-                            self.recent_store.record_visit(&tab.url, &tab.title).is_ok();
+                        if let Ok(Some(saved)) =
+                            self.recent_store.record_visit(&tab.url, &tab.title)
+                        {
+                            self.saved_history = saved.history;
+                            recorded_visit = true;
+                        }
                         self.history.push(HistoryEntry {
                             name: tab.title.clone(),
                             url: tab.url.clone(),
@@ -1674,6 +1695,12 @@ impl App {
                     self.resize();
                 }
             }
+            Action::OpenSaved(index) => {
+                if let Some(entry) = self.saved_history.get(index) {
+                    let url = entry.url.clone();
+                    self.load(&url)?;
+                }
+            }
             Action::OpenHistory(index) => {
                 if let Some(entry) = self.history.get(index) {
                     let url = entry.url.clone();
@@ -2143,7 +2170,7 @@ impl App {
                     .map_err(|error| anyhow::anyhow!("Could not clear browsing data. {error}"))?;
                 self.history.clear();
                 if !self.private {
-                    self.recent_store.clear_history()?;
+                    self.saved_history = self.recent_store.clear_history()?.history;
                     self.imported = self.import_store.clear_history()?;
                 }
                 self.popular_shortcuts.clear();
