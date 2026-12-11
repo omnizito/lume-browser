@@ -67,6 +67,20 @@ fn days_at<'a>(
     days.into_iter().map(|(_, day)| day).collect()
 }
 
+/// "Today at 14:05", "Yesterday at 09:30" or a date with the time, for a time in microseconds.
+pub fn describe_time(micros: i64) -> String {
+    let now = std::time::UNIX_EPOCH
+        .elapsed()
+        .map_or(0, |elapsed| elapsed.as_secs() as i64);
+    let seconds = micros / 1_000_000;
+    let local = seconds + utc_offset(seconds);
+    let minutes = local.rem_euclid(86_400) / 60;
+    let day = day_label(
+        local.div_euclid(86_400),
+        (now + utc_offset(now)).div_euclid(86_400),
+    );
+    format!("{day} at {:02}:{:02}", minutes / 60, minutes % 60)
+}
 fn day_label(day: i64, today: i64) -> String {
     match today - day {
         0 => "Today".into(),

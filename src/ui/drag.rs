@@ -191,6 +191,7 @@ impl App {
                     let tab = self.tabs.remove(index);
                     self.tabs.insert(slot - usize::from(slot > index), tab);
                     self.active = self.tabs.iter().position(|tab| tab.id == active).unwrap();
+                    self.keep_pinned_first();
                     self.resize();
                 }
                 Some(Target::Split(slot)) if split_source(&self.tabs[index]) => {

@@ -165,6 +165,65 @@ impl Store {
         Ok(())
     }
 
+    /// Adds url to Lume's own bookmarks, or removes it when it is already there. Returns the
+    /// saved data and whether the page is now bookmarked.
+    pub fn toggle_bookmark(&self, url: &str, title: &str) -> Result<(Collections, bool)> {
+        let added = std::time::UNIX_EPOCH.elapsed()?.as_micros() as i64;
+        let entry =
+            Entry::new(url, title, "", added).context("Only web pages can be bookmarked")?;
+        self.update(|saved| {
+            let before = saved.bookmarks.len();
+            saved.bookmarks.retain(|bookmark| bookmark.url != entry.url);
+            let bookmarked = saved.bookmarks.len() == before;
+            if bookmarked {
+                saved.bookmarks.push(entry);
+            }
+            bookmarked
+        })
+    }
+
+    pub fn remove_bookmark(&self, url: &str) -> Result<Collections> {
+        self.update(|saved| saved.bookmarks.retain(|bookmark| bookmark.url != url))
+            .map(|(saved, ())| saved)
+    }
+
+    /// Changes a bookmark's name, address or folder. The edit time is kept for sync.
+    pub fn edit_bookmark(
+        &self,
+        url: &str,
+        name: &str,
+        new_url: &str,
+        folder: &str,
+    ) -> Result<Collections> {
+        let changed = std::time::UNIX_EPOCH.elapsed()?.as_micros() as i64;
+        let entry = Entry::new(new_url, name.trim(), folder.trim(), changed)
+            .context("Enter a valid HTTP or HTTPS address")?;
+        self.update(|saved| {
+            let position = saved
+                .bookmarks
+                .iter()
+                .position(|bookmark| bookmark.url == url);
+            saved
+                .bookmarks
+                .retain(|bookmark| bookmark.url != url && bookmark.url != entry.url);
+            let position = position
+                .unwrap_or(saved.bookmarks.len())
+                .min(saved.bookmarks.len());
+            saved.bookmarks.insert(position, entry);
+        })
+        .map(|(saved, ())| saved)
+    }
+
+    /// Replaces the bookmarks and history, as a sync merge produced them.
+    pub fn replace(&self, bookmarks: Vec<Entry>, mut history: Vec<Entry>) -> Result<Collections> {
+        history.sort_by_key(|entry| std::cmp::Reverse(entry.last_visit));
+        history.truncate(HISTORY_LIMIT);
+        self.update(|saved| {
+            saved.bookmarks = bookmarks;
+            saved.history = history;
+        })
+        .map(|(saved, ())| saved)
+    }
     pub fn load(&self) -> Result<Collections> {
         match File::open(&self.0) {
             Ok(file) => serde_json::from_reader(BufReader::new(file))
@@ -428,6 +487,25 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn toggles_and_removes_bookmarks() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::recent(directory.path());
+        let (saved, added) = store.toggle_bookmark("https://example.org/", "Example")?;
+        assert!(added);
+        assert_eq!(saved.bookmarks.len(), 1);
+        assert_eq!(saved.bookmarks[0].name, "Example");
+        store.toggle_bookmark("https://lume.test/a", "")?;
+        let (saved, added) = store.toggle_bookmark("https://example.org/", "Example")?;
+        assert!(!added);
+        assert_eq!(saved.bookmarks.len(), 1);
+        assert!(store.toggle_bookmark("about:blank", "").is_err());
+        let saved = store.remove_bookmark("https://lume.test/a")?;
+        assert!(saved.bookmarks.is_empty());
+        assert!(store.load()?.bookmarks.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn imports_profiles_without_duplicates_and_keeps_existing_data() -> Result<()> {

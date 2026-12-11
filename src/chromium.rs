@@ -1,7 +1,7 @@
 //! Chromium Embedded Framework runtime and tab callbacks shared by both desktops.
 use std::{
     cell::OnceCell,
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -12,13 +12,27 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use cef::*;
 
-use crate::{address::web_url, blocking::filter_engine, site_icons};
+use crate::{
+    address::{page_url, web_url},
+    blocking::filter_engine,
+    page_scripts, site_icons,
+    site_permissions::Kind,
+    site_settings,
+};
 
 thread_local! {
     static FILTERS: OnceCell<adblock::Engine> = const { OnceCell::new() };
 }
 static LIVE_BROWSERS: AtomicUsize = AtomicUsize::new(0);
 static RELAUNCHES: Mutex<VecDeque<Option<String>>> = Mutex::new(VecDeque::new());
+/// Upgrade plain HTTP navigations to HTTPS.
+static HTTPS_ONLY: AtomicBool = AtomicBool::new(false);
+/// Hosts the user chose to open over HTTP in this session.
+static HTTP_ALLOWED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+/// Offer to save and fill passwords (off in private windows).
+static PASSWORDS: AtomicBool = AtomicBool::new(false);
+/// Open new tabs in Chromium's own style so Chrome extensions can run.
+static EXTENSIONS: AtomicBool = AtomicBool::new(false);
 
 #[cfg(windows)]
 type NativeKey = cef::sys::MSG;
@@ -128,7 +142,28 @@ pub enum Event {
     Changed,
     SiteIconChanged,
     Open(String),
-    Shortcut { key: i32, modifiers: u32 },
+    Shortcut {
+        key: i32,
+        modifiers: u32,
+    },
+    /// A site asked for a permission; see [permission_request].
+    Permission(u64),
+    /// The page wants a context menu; see [context_menu].
+    ContextMenu(u64),
+    /// Put this text on the clipboard.
+    Copy(String),
+    /// Search the web for this text in a new tab.
+    Search(String),
+    /// The HTTPS version of this HTTP address failed; ask before opening it insecurely.
+    InsecureFallback(String),
+    /// A message for the user from a Lume page script (reader mode, picture in picture).
+    Notice(String),
+    /// The user signed in; offer to save the password.
+    Password {
+        origin: String,
+        username: String,
+        password: String,
+    },
 }
 
 #[derive(Default)]
@@ -143,6 +178,18 @@ pub struct State {
     events: Mutex<VecDeque<Event>>,
     title: Mutex<String>,
     favicon_request: Mutex<Option<FaviconRequest>>,
+    menu_target: Mutex<MenuTarget>,
+    /// Frames currently playing sound, as reported by [page_scripts::AUDIO].
+    audio: Mutex<BTreeSet<String>>,
+    pub audible: AtomicBool,
+    /// (https address, original http address) while an upgraded navigation loads.
+    https_attempt: Mutex<Option<(String, String)>>,
+    /// Secret that Lume's page scripts put in their messages, so pages cannot forge them.
+    token: String,
+    /// Lume ran a script that may report a notice.
+    expect_notice: AtomicBool,
+    /// Cookies the current site has, counted when its page finishes loading.
+    pub cookies: AtomicU32,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -226,7 +273,10 @@ impl Page {
     }
 
     pub fn create(window: WindowInfo, context: &mut RequestContext, enabled: bool) -> Result<Self> {
-        let state = Arc::new(State::default());
+        let state = Arc::new(State {
+            token: random_token(),
+            ..State::default()
+        });
         state.enabled.store(enabled, Relaxed);
         let mut client = TabClient::new(Arc::clone(&state));
         let settings = BrowserSettings {
@@ -273,7 +323,11 @@ impl Page {
     }
 
     pub fn navigate(&self, url: &str) -> Result<()> {
-        let url = web_url(url).context("Enter a valid HTTP or HTTPS address")?;
+        let url = if internal_page(url) {
+            url.to_owned()
+        } else {
+            page_url(url).context("Enter a valid HTTP or HTTPS address")?
+        };
         let frame = self
             .browser
             .main_frame()
@@ -282,6 +336,17 @@ impl Page {
         Ok(())
     }
 
+    /// Opens Chromium's developer tools for this page in their own window, or closes them.
+    pub fn toggle_dev_tools(&self) {
+        let Some(host) = self.browser.host() else {
+            return;
+        };
+        if host.has_dev_tools() != 0 {
+            host.close_dev_tools();
+        } else {
+            show_dev_tools(&host, None);
+        }
+    }
     pub fn title(&self) -> String {
         self.state
             .title
@@ -294,6 +359,108 @@ impl Page {
         self.browser
             .main_frame()
             .map(|frame| CefString::from(&frame.url()).to_string())
+    }
+
+    /// Whether the page plays sound that is not muted by the page itself.
+    pub fn audible(&self) -> bool {
+        self.state.audible.load(Relaxed)
+    }
+
+    pub fn muted(&self) -> bool {
+        self.browser
+            .host()
+            .is_some_and(|host| host.is_audio_muted() != 0)
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        if let Some(host) = self.browser.host() {
+            host.set_audio_muted(muted.into());
+        }
+    }
+
+    /// Zoom as a factor, 1.0 being 100%.
+    pub fn zoom_factor(&self) -> f64 {
+        self.browser
+            .host()
+            .map_or(1.0, |host| 1.2_f64.powf(host.zoom_level()))
+    }
+
+    /// Zooms the page and remembers the zoom for its site.
+    pub fn set_zoom_factor(&self, factor: f64) {
+        let level = factor.clamp(0.25, 5.0).log(1.2);
+        let level = if level.abs() < 0.01 { 0.0 } else { level };
+        if let Some(host) = self.browser.host() {
+            host.set_zoom_level(level);
+        }
+        if let Some(site) = self.uri().as_deref().and_then(site_settings::host_of) {
+            site_settings::update(&site, |entry| entry.zoom = level);
+        }
+    }
+
+    /// Deletes cookies and stored data of the current site, then reloads it.
+    pub fn clear_site_data(&self) -> Result<()> {
+        let url = self
+            .uri()
+            .as_deref()
+            .and_then(web_url)
+            .context("Open a web page first")?;
+        let origin = url.origin().ascii_serialization();
+        let host = self.browser.host().context("Chromium has no tab host")?;
+        let mut params = dictionary_value_create().context("Chromium could not build a request")?;
+        params.set_string(
+            Some(&CefString::from("origin")),
+            Some(&CefString::from(origin.as_str())),
+        );
+        params.set_string(
+            Some(&CefString::from("storageTypes")),
+            Some(&CefString::from("all")),
+        );
+        host.execute_dev_tools_method(
+            0,
+            Some(&CefString::from("Storage.clearDataForOrigin")),
+            Some(&mut params),
+        );
+        if let Some(cookies) = host
+            .request_context()
+            .and_then(|context| context.cookie_manager(None))
+        {
+            let address = CefString::from(format!("{origin}/").as_str());
+            cookies.delete_cookies(Some(&address), None, None);
+        }
+        self.browser.reload();
+        Ok(())
+    }
+
+    /// Shows the article in reader mode, or the original page when reader mode is on.
+    pub fn toggle_reader(&self) {
+        self.run_with_notice(&page_scripts::reader(&self.state.token), false);
+    }
+
+    pub fn picture_in_picture(&self) {
+        self.run_with_notice(&page_scripts::picture_in_picture(&self.state.token), true);
+    }
+
+    /// Runs a Lume script in the main frame. `gesture` makes it count as a user action,
+    /// which APIs such as picture in picture require.
+    fn run_with_notice(&self, script: &str, gesture: bool) {
+        self.state.expect_notice.store(true, Relaxed);
+        if gesture
+            && let Some(host) = self.browser.host()
+            && let Some(mut params) = dictionary_value_create()
+        {
+            params.set_string(
+                Some(&CefString::from("expression")),
+                Some(&CefString::from(script)),
+            );
+            params.set_bool(Some(&CefString::from("userGesture")), 1);
+            host.execute_dev_tools_method(
+                0,
+                Some(&CefString::from("Runtime.evaluate")),
+                Some(&mut params),
+            );
+        } else if let Some(frame) = self.browser.main_frame() {
+            frame.execute_java_script(Some(&CefString::from(script)), None, 0);
+        }
     }
 }
 
@@ -317,9 +484,446 @@ wrap_client! {
         fn keyboard_handler(&self) -> Option<KeyboardHandler> { Some(TabKeyboard::new(self.state.clone())) }
         fn download_handler(&self) -> Option<DownloadHandler> { Some(TabDownloads::new()) }
         fn find_handler(&self) -> Option<FindHandler> { Some(TabFind::new(self.state.clone())) }
+        fn permission_handler(&self) -> Option<PermissionHandler> { Some(TabPermissions::new(self.state.clone())) }
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> { Some(TabMenu::new(self.state.clone())) }
     }
 }
 
+/// Opens the developer tools window, inspecting the element at `at` (page coordinates) if given.
+fn show_dev_tools(host: &BrowserHost, at: Option<Point>) {
+    #[cfg(windows)]
+    let info = {
+        let base = WindowInfo::default();
+        let parent = base.parent_window;
+        base.set_as_popup(parent, "Developer tools - Lume")
+    };
+    #[cfg(target_os = "linux")]
+    let info = WindowInfo {
+        window_name: CefString::from("Developer tools - Lume"),
+        bounds: Rect {
+            x: 80,
+            y: 80,
+            width: 1100,
+            height: 760,
+        },
+        ..Default::default()
+    };
+    // A top-level DevTools window needs CEF's default (Chrome) style: Alloy refuses it.
+    host.show_dev_tools(
+        Some(&info),
+        None,
+        Some(&BrowserSettings::default()),
+        at.as_ref(),
+    );
+}
+/// A site's request waiting for the user's answer.
+#[derive(Clone, Debug)]
+pub struct PermissionRequest {
+    pub id: u64,
+    pub origin: String,
+    pub kinds: Vec<Kind>,
+}
+
+enum PermissionReply {
+    Media {
+        callback: MediaAccessCallback,
+        mask: u32,
+    },
+    Prompt(PermissionPromptCallback),
+}
+
+thread_local! {
+    // CEF calls the permission handler on the UI thread, which also shows the question.
+    static PERMISSIONS: std::cell::RefCell<std::collections::HashMap<u64, (PermissionRequest, PermissionReply)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+/// Media requests have no CEF id; number them apart from prompt ids.
+static MEDIA_REQUESTS: AtomicU64 = AtomicU64::new(1 << 62);
+
+fn media_kinds(mask: u32) -> Vec<Kind> {
+    use sys::cef_media_access_permission_types_t as Media;
+    let mut kinds = Vec::new();
+    if mask & Media::CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE as u32 != 0 {
+        kinds.push(Kind::Camera);
+    }
+    if mask & Media::CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE as u32 != 0 {
+        kinds.push(Kind::Microphone);
+    }
+    if mask
+        & (Media::CEF_MEDIA_PERMISSION_DESKTOP_VIDEO_CAPTURE as u32
+            | Media::CEF_MEDIA_PERMISSION_DESKTOP_AUDIO_CAPTURE as u32)
+        != 0
+    {
+        kinds.push(Kind::Screen);
+    }
+    kinds
+}
+
+fn prompt_kinds(mask: u32) -> Vec<Kind> {
+    use sys::cef_permission_request_types_t as Type;
+    let mut kinds = Vec::new();
+    let mut rest = mask;
+    for (flag, kind) in [
+        (
+            Type::CEF_PERMISSION_TYPE_CAMERA_STREAM as u32
+                | Type::CEF_PERMISSION_TYPE_CAMERA_PAN_TILT_ZOOM as u32,
+            Kind::Camera,
+        ),
+        (
+            Type::CEF_PERMISSION_TYPE_MIC_STREAM as u32,
+            Kind::Microphone,
+        ),
+        (Type::CEF_PERMISSION_TYPE_GEOLOCATION as u32, Kind::Location),
+        (
+            Type::CEF_PERMISSION_TYPE_NOTIFICATIONS as u32,
+            Kind::Notifications,
+        ),
+        (Type::CEF_PERMISSION_TYPE_CLIPBOARD as u32, Kind::Clipboard),
+        (Type::CEF_PERMISSION_TYPE_MIDI_SYSEX as u32, Kind::Midi),
+    ] {
+        if mask & flag != 0 {
+            kinds.push(kind);
+            rest &= !flag;
+        }
+    }
+    if rest != 0 {
+        kinds.push(Kind::Other);
+    }
+    kinds
+}
+
+fn origin_text(origin: Option<&CefString>) -> String {
+    origin
+        .map(|origin| origin.to_string())
+        .unwrap_or_default()
+        .trim_end_matches('/')
+        .to_owned()
+}
+
+impl PermissionReply {
+    fn send(self, allowed: bool) {
+        match self {
+            Self::Media { callback, mask } => callback.cont(if allowed { mask } else { 0 }),
+            Self::Prompt(callback) => callback.cont(if allowed {
+                PermissionRequestResult::ACCEPT
+            } else {
+                PermissionRequestResult::DENY
+            }),
+        }
+    }
+}
+
+/// Answers now from a remembered decision, or queues the request and tells the tab's window.
+fn ask_permission(state: &State, request: PermissionRequest, reply: PermissionReply) {
+    if let Some(allowed) = crate::site_permissions::remembered(&request.origin, &request.kinds) {
+        reply.send(allowed);
+        return;
+    }
+    let id = request.id;
+    PERMISSIONS.with_borrow_mut(|pending| pending.insert(id, (request, reply)));
+    state.post(Event::Permission(id));
+}
+
+/// The request behind an [`Event::Permission`], if it is still waiting.
+pub fn permission_request(id: u64) -> Option<PermissionRequest> {
+    PERMISSIONS.with_borrow(|pending| pending.get(&id).map(|(request, _)| request.clone()))
+}
+
+/// Sends the user's answer and, unless `remember` is false, keeps it for the site.
+pub fn answer_permission(id: u64, allowed: bool, remember: bool) {
+    let Some((request, reply)) = PERMISSIONS.with_borrow_mut(|pending| pending.remove(&id)) else {
+        return;
+    };
+    if remember {
+        let _ = crate::site_permissions::remember(&request.origin, &request.kinds, allowed);
+    }
+    reply.send(allowed);
+}
+
+wrap_permission_handler! {
+    struct TabPermissions { state: Arc<State> }
+    impl PermissionHandler {
+        fn on_request_media_access_permission(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, origin: Option<&CefString>, mask: u32, callback: Option<&mut MediaAccessCallback>) -> i32 {
+            let Some(callback) = callback else { return 0 };
+            let kinds = media_kinds(mask);
+            if kinds.is_empty() {
+                callback.cont(0);
+                return 1;
+            }
+            let request = PermissionRequest {
+                id: MEDIA_REQUESTS.fetch_add(1, Relaxed),
+                origin: origin_text(origin),
+                kinds,
+            };
+            ask_permission(&self.state, request, PermissionReply::Media { callback: callback.clone(), mask });
+            1
+        }
+
+        fn on_show_permission_prompt(&self, _browser: Option<&mut Browser>, prompt_id: u64, origin: Option<&CefString>, mask: u32, callback: Option<&mut PermissionPromptCallback>) -> i32 {
+            let Some(callback) = callback else { return 0 };
+            let request = PermissionRequest {
+                id: prompt_id,
+                origin: origin_text(origin),
+                kinds: prompt_kinds(mask),
+            };
+            ask_permission(&self.state, request, PermissionReply::Prompt(callback.clone()));
+            1
+        }
+
+        fn on_dismiss_permission_prompt(&self, _browser: Option<&mut Browser>, prompt_id: u64, _result: PermissionRequestResult) {
+            PERMISSIONS.with_borrow_mut(|pending| pending.remove(&prompt_id));
+        }
+    }
+}
+
+/// Lume's own context menu commands, in CEF's range for embedder commands.
+mod command {
+    pub const OPEN_LINK: i32 = 26501;
+    pub const COPY_LINK: i32 = 26502;
+    pub const SAVE_LINK: i32 = 26503;
+    pub const OPEN_MEDIA: i32 = 26504;
+    pub const SAVE_MEDIA: i32 = 26505;
+    pub const COPY_MEDIA: i32 = 26506;
+    pub const SEARCH: i32 = 26507;
+    pub const VIEW_SOURCE: i32 = 26508;
+    pub const INSPECT: i32 = 26509;
+    pub const COPY_PAGE: i32 = 26510;
+}
+
+/// One row of a page's context menu, as Lume draws it.
+#[derive(Clone, Debug)]
+pub enum MenuEntry {
+    Divider,
+    Item {
+        id: i32,
+        label: String,
+        hint: &'static str,
+        enabled: bool,
+    },
+}
+
+/// A context menu waiting to be shown; `x` and `y` are in page coordinates.
+#[derive(Clone, Debug)]
+pub struct ContextMenu {
+    pub x: i32,
+    pub y: i32,
+    pub entries: Vec<MenuEntry>,
+}
+
+/// What the menu was opened on, kept to run Lume's own commands.
+#[derive(Clone, Default)]
+struct MenuTarget {
+    link: String,
+    media: String,
+    selection: String,
+    page: String,
+    x: i32,
+    y: i32,
+}
+
+thread_local! {
+    static CONTEXT_MENUS: std::cell::RefCell<std::collections::HashMap<u64, (ContextMenu, RunContextMenuCallback)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+static CONTEXT_MENU_IDS: AtomicU64 = AtomicU64::new(1);
+
+fn text(value: CefStringUserfree) -> String {
+    CefString::from(&value).to_string()
+}
+
+/// The menu behind an [`Event::ContextMenu`], if it is still open.
+pub fn context_menu(id: u64) -> Option<ContextMenu> {
+    CONTEXT_MENUS.with_borrow(|menus| menus.get(&id).map(|(menu, _)| menu.clone()))
+}
+
+/// Runs the chosen command, or closes the menu when `command` is `None`.
+pub fn answer_context_menu(id: u64, command: Option<i32>) {
+    let Some((_, callback)) = CONTEXT_MENUS.with_borrow_mut(|menus| menus.remove(&id)) else {
+        return;
+    };
+    match command {
+        Some(command) => callback.cont(command, EventFlags::default()),
+        None => callback.cancel(),
+    }
+}
+
+fn short(text: &str) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.chars().count() > 32 {
+        format!("{}…", text.chars().take(31).collect::<String>())
+    } else {
+        text
+    }
+}
+
+fn shortcut_hint(command: i32) -> &'static str {
+    use sys::cef_menu_id_t as Id;
+    match command {
+        c if c == Id::MENU_ID_BACK as i32 => "Alt+Left",
+        c if c == Id::MENU_ID_FORWARD as i32 => "Alt+Right",
+        c if c == Id::MENU_ID_RELOAD as i32 => "Ctrl+R",
+        c if c == Id::MENU_ID_PRINT as i32 => "Ctrl+P",
+        c if c == Id::MENU_ID_UNDO as i32 => "Ctrl+Z",
+        c if c == Id::MENU_ID_REDO as i32 => "Ctrl+Y",
+        c if c == Id::MENU_ID_CUT as i32 => "Ctrl+X",
+        c if c == Id::MENU_ID_COPY as i32 => "Ctrl+C",
+        c if c == Id::MENU_ID_PASTE as i32 => "Ctrl+V",
+        c if c == Id::MENU_ID_SELECT_ALL as i32 => "Ctrl+A",
+        command::INSPECT => "F12",
+        _ => "",
+    }
+}
+
+wrap_context_menu_handler! {
+    struct TabMenu { state: Arc<State> }
+    impl ContextMenuHandler {
+        fn on_before_context_menu(&self, browser: Option<&mut Browser>, _frame: Option<&mut Frame>, params: Option<&mut ContextMenuParams>, model: Option<&mut MenuModel>) {
+            let (Some(params), Some(model)) = (params, model) else { return };
+            use sys::cef_menu_id_t as Id;
+            // CEF's type and edit-state bits.
+            let kind = params.type_flags().as_ref().0;
+            let edit = params.edit_state_flags().as_ref().0;
+            let link = text(params.link_url());
+            let selection = text(params.selection_text());
+            let media_kind = *params.media_type().as_ref();
+            let media = if matches!(
+                media_kind,
+                sys::cef_context_menu_media_type_t::CM_MEDIATYPE_IMAGE
+                    | sys::cef_context_menu_media_type_t::CM_MEDIATYPE_VIDEO
+                    | sys::cef_context_menu_media_type_t::CM_MEDIATYPE_AUDIO
+            ) {
+                text(params.source_url())
+            } else {
+                String::new()
+            };
+            let noun = match media_kind {
+                sys::cef_context_menu_media_type_t::CM_MEDIATYPE_VIDEO => "video",
+                sys::cef_context_menu_media_type_t::CM_MEDIATYPE_AUDIO => "audio",
+                _ => "image",
+            };
+            if let Ok(mut target) = self.state.menu_target.lock() {
+                *target = MenuTarget {
+                    link: link.clone(),
+                    media: media.clone(),
+                    selection: selection.clone(),
+                    page: text(params.page_url()),
+                    x: params.xcoord(),
+                    y: params.ycoord(),
+                };
+            }
+            model.clear();
+            let add = |id: i32, label: &str, enabled: bool| {
+                model.add_item(id, Some(&CefString::from(label)));
+                model.set_enabled(id, enabled.into());
+            };
+            let mut section = false;
+            let divide = |model: &MenuModel, section: &mut bool| {
+                if *section {
+                    model.add_separator();
+                }
+                *section = true;
+            };
+            if web_url(&link).is_some() {
+                divide(model, &mut section);
+                add(command::OPEN_LINK, "Open link in new tab", true);
+                add(command::SAVE_LINK, "Save link as…", true);
+                add(command::COPY_LINK, "Copy link address", true);
+            }
+            if web_url(&media).is_some() {
+                divide(model, &mut section);
+                add(command::OPEN_MEDIA, &format!("Open {noun} in new tab"), true);
+                add(command::SAVE_MEDIA, &format!("Save {noun} as…"), true);
+                add(command::COPY_MEDIA, &format!("Copy {noun} address"), true);
+            }
+            if kind & 32 != 0 {
+                // Editable field.
+                divide(model, &mut section);
+                add(Id::MENU_ID_UNDO as i32, "Undo", edit & 1 != 0);
+                add(Id::MENU_ID_REDO as i32, "Redo", edit & 2 != 0);
+                model.add_separator();
+                add(Id::MENU_ID_CUT as i32, "Cut", edit & 4 != 0);
+                add(Id::MENU_ID_COPY as i32, "Copy", edit & 8 != 0);
+                add(Id::MENU_ID_PASTE as i32, "Paste", edit & 16 != 0);
+                add(Id::MENU_ID_DELETE as i32, "Delete", edit & 32 != 0);
+                model.add_separator();
+                add(Id::MENU_ID_SELECT_ALL as i32, "Select all", edit & 64 != 0);
+            } else if !selection.trim().is_empty() {
+                divide(model, &mut section);
+                add(Id::MENU_ID_COPY as i32, "Copy", true);
+            }
+            if !selection.trim().is_empty() {
+                add(command::SEARCH, &format!("Search the web for “{}”", short(&selection)), true);
+            }
+            if kind & (4 | 8 | 16 | 32) == 0 {
+                // Plain page.
+                let (back, forward) = browser.as_ref().map_or((false, false), |browser| {
+                    (browser.can_go_back() != 0, browser.can_go_forward() != 0)
+                });
+                divide(model, &mut section);
+                add(Id::MENU_ID_BACK as i32, "Back", back);
+                add(Id::MENU_ID_FORWARD as i32, "Forward", forward);
+                add(Id::MENU_ID_RELOAD as i32, "Reload", true);
+                model.add_separator();
+                add(command::COPY_PAGE, "Copy page address", true);
+                add(Id::MENU_ID_PRINT as i32, "Print…", true);
+                add(command::VIEW_SOURCE, "View page source", true);
+            }
+            divide(model, &mut section);
+            add(command::INSPECT, "Inspect", true);
+        }
+
+        fn run_context_menu(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, params: Option<&mut ContextMenuParams>, model: Option<&mut MenuModel>, callback: Option<&mut RunContextMenuCallback>) -> i32 {
+            let (Some(params), Some(model), Some(callback)) = (params, model, callback) else { return 0 };
+            let entries = (0..model.count())
+                .map(|index| {
+                    if *model.type_at(index).as_ref() == sys::cef_menu_item_type_t::MENUITEMTYPE_SEPARATOR {
+                        MenuEntry::Divider
+                    } else {
+                        let id = model.command_id_at(index);
+                        MenuEntry::Item {
+                            id,
+                            label: text(model.label_at(index)),
+                            hint: shortcut_hint(id),
+                            enabled: model.is_enabled_at(index) != 0,
+                        }
+                    }
+                })
+                .collect();
+            let menu = ContextMenu { x: params.xcoord(), y: params.ycoord(), entries };
+            let id = CONTEXT_MENU_IDS.fetch_add(1, Relaxed);
+            CONTEXT_MENUS.with_borrow_mut(|menus| menus.insert(id, (menu, callback.clone())));
+            self.state.post(Event::ContextMenu(id));
+            1
+        }
+
+        fn on_context_menu_command(&self, browser: Option<&mut Browser>, _frame: Option<&mut Frame>, _params: Option<&mut ContextMenuParams>, command_id: i32, _event_flags: EventFlags) -> i32 {
+            let Ok(target) = self.state.menu_target.lock().map(|target| target.clone()) else { return 0 };
+            let download = |url: &str| {
+                if let Some(host) = browser.as_ref().and_then(|browser| browser.host()) {
+                    host.start_download(Some(&CefString::from(url)));
+                }
+            };
+            match command_id {
+                command::OPEN_LINK => self.state.post(Event::Open(target.link)),
+                command::OPEN_MEDIA => self.state.post(Event::Open(target.media)),
+                command::COPY_LINK => self.state.post(Event::Copy(target.link)),
+                command::COPY_MEDIA => self.state.post(Event::Copy(target.media)),
+                command::COPY_PAGE => self.state.post(Event::Copy(target.page)),
+                command::SAVE_LINK => download(&target.link),
+                command::SAVE_MEDIA => download(&target.media),
+                command::SEARCH => self.state.post(Event::Search(target.selection.trim().to_owned())),
+                command::VIEW_SOURCE => self.state.post(Event::Open(format!("view-source:{}", target.page))),
+                command::INSPECT => {
+                    if let Some(host) = browser.as_ref().and_then(|browser| browser.host()) {
+                        show_dev_tools(&host, Some(Point { x: target.x, y: target.y }));
+                    }
+                }
+                _ => return 0,
+            }
+            1
+        }
+    }
+}
 wrap_find_handler! {
     struct TabFind { state: Arc<State> }
     impl FindHandler {
@@ -345,10 +949,62 @@ wrap_display_handler! {
             }
         }
 
-        fn on_address_change(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _url: Option<&CefString>) {
+        fn on_address_change(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, url: Option<&CefString>) {
             if frame.is_some_and(|frame| frame.is_main() != 0) {
+                // Apply the zoom remembered for this site before the page paints.
+                if site_settings::configured()
+                    && let Some(host) = url.and_then(|url| site_settings::host_of(&url.to_string()))
+                    && let Some(browser_host) = browser.and_then(|browser| browser.host())
+                {
+                    let level = site_settings::get(&host).zoom;
+                    if (browser_host.zoom_level() - level).abs() > 0.01 {
+                        browser_host.set_zoom_level(level);
+                    }
+                }
                 self.state.post(Event::Changed);
             }
+        }
+
+        fn on_console_message(&self, browser: Option<&mut Browser>, _level: LogSeverity, message: Option<&CefString>, _source: Option<&CefString>, _line: i32) -> i32 {
+            let Some(message) = message.map(ToString::to_string) else { return 0 };
+            let Some(rest) = message.strip_prefix("lume:") else { return 0 };
+            if let Some(report) = rest.strip_prefix("audio:")
+                && let Some((frame, playing)) = report.rsplit_once(':')
+                && let Ok(mut frames) = self.state.audio.lock()
+            {
+                if playing == "1" {
+                    frames.insert(frame.to_owned());
+                } else {
+                    frames.remove(frame);
+                }
+                if self.state.audible.swap(!frames.is_empty(), Relaxed) != !frames.is_empty() {
+                    self.state.post(Event::Changed);
+                }
+                return 1;
+            }
+            let token = format!("{}:", self.state.token);
+            if let Some(text) = rest.strip_prefix("notice:").and_then(|text| text.strip_prefix(&token)) {
+                if self.state.expect_notice.swap(false, Relaxed) {
+                    self.state.post(Event::Notice(text.chars().take(300).collect()));
+                }
+                return 1;
+            }
+            if let Some(data) = rest.strip_prefix("password:").and_then(|data| data.strip_prefix(&token)) {
+                let origin = browser.and_then(|browser| browser.main_frame())
+                    .and_then(|frame| web_url(&CefString::from(&frame.url()).to_string()))
+                    .map(|url| url.origin().ascii_serialization());
+                if let (Some(origin), Ok(login)) = (origin, serde_json::from_str::<serde_json::Value>(data))
+                    && let Some(password) = login["p"].as_str().filter(|password| !password.is_empty())
+                {
+                    self.state.post(Event::Password {
+                        origin,
+                        username: login["u"].as_str().unwrap_or_default().chars().take(256).collect(),
+                        password: password.chars().take(1024).collect(),
+                    });
+                }
+                return 1;
+            }
+            0
         }
 
         fn on_favicon_urlchange(&self, browser: Option<&mut Browser>, icon_urls: Option<&mut CefStringList>) {
@@ -442,11 +1098,39 @@ wrap_load_handler! {
             self.state.post(Event::Changed);
         }
 
-        fn on_load_end(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _status: i32) {
-            let Some(frame) = frame.filter(|frame| frame.is_main() != 0) else { return };
+        fn on_load_start(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _transition: TransitionType) {
+            if frame.is_some_and(|frame| frame.is_main() != 0) {
+                if let Ok(mut frames) = self.state.audio.lock() {
+                    frames.clear();
+                }
+                if self.state.audible.swap(false, Relaxed) {
+                    self.state.post(Event::Changed);
+                }
+            }
+        }
+
+        fn on_load_end(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, _status: i32) {
+            let Some(frame) = frame else { return };
             let url = CefString::from(&frame.url()).to_string();
-            if web_url(&url).is_none() {
+            let Some(address) = web_url(&url) else { return };
+            frame.execute_java_script(Some(&CefString::from(page_scripts::AUDIO)), None, 0);
+            if frame.is_main() == 0 {
                 return;
+            }
+            if let Ok(mut attempt) = self.state.https_attempt.lock() {
+                *attempt = None;
+            }
+            if let Some(host) = browser.and_then(|browser| browser.host()) {
+                count_cookies(&host, address.as_str(), &self.state);
+            }
+            if PASSWORDS.load(Relaxed) && address.scheme() == "https" {
+                let capture = page_scripts::password_capture(&self.state.token);
+                frame.execute_java_script(Some(&CefString::from(capture.as_str())), None, 0);
+                let origin = address.origin().ascii_serialization();
+                if let Some((username, password)) = crate::passwords::login_for(&origin) {
+                    let fill = page_scripts::password_fill(&origin, &username, &password);
+                    frame.execute_java_script(Some(&CefString::from(fill.as_str())), None, 0);
+                }
             }
             self.state.ready.store(true, Relaxed);
             if self.state.enabled.load(Relaxed) {
@@ -465,8 +1149,15 @@ wrap_load_handler! {
             self.state.post(Event::Changed);
         }
 
-        fn on_load_error(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, error: Errorcode, _text: Option<&CefString>, _url: Option<&CefString>) {
+        fn on_load_error(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, error: Errorcode, _text: Option<&CefString>, url: Option<&CefString>) {
             if error != Errorcode::ABORTED && frame.is_some_and(|frame| frame.is_main() != 0) {
+                let failed = url.and_then(|url| web_url(&url.to_string()));
+                let attempt = self.state.https_attempt.lock().ok().and_then(|mut attempt| attempt.take());
+                if let (Some(failed), Some((secure, insecure))) = (failed, attempt)
+                    && web_url(&secure).is_some_and(|secure| secure.host_str() == failed.host_str())
+                {
+                    self.state.post(Event::InsecureFallback(insecure));
+                }
                 self.state.ready.store(true, Relaxed);
                 self.state.post(Event::Changed);
             }
@@ -477,12 +1168,30 @@ wrap_load_handler! {
 wrap_request_handler! {
     struct TabRequests { state: Arc<State> }
     impl RequestHandler {
-        fn on_before_browse(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, request: Option<&mut Request>, _gesture: i32, _redirect: i32) -> i32 {
-            if frame.is_some_and(|frame| frame.is_main() != 0) && let Some(request) = request {
-                let url = CefString::from(&request.url()).to_string();
-                return (url != "about:blank" && web_url(&url).is_none()).into();
+        fn on_before_browse(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, request: Option<&mut Request>, _gesture: i32, redirect: i32) -> i32 {
+            let Some(frame) = frame.filter(|frame| frame.is_main() != 0) else { return 0 };
+            let Some(request) = request else { return 0 };
+            let url = CefString::from(&request.url()).to_string();
+            if internal_page(&url) {
+                return 0;
             }
-            0
+            if let Some(secure) = https_upgrade(&url, HTTPS_ONLY.load(Relaxed)) {
+                // The HTTPS site sent us back to HTTP: upgrading again would loop.
+                if redirect != 0
+                    && let Ok(mut attempt) = self.state.https_attempt.lock()
+                    && attempt.as_ref().is_some_and(|(tried, _)| site_settings::host_of(tried) == site_settings::host_of(&url))
+                {
+                    *attempt = None;
+                    self.state.post(Event::InsecureFallback(url));
+                    return 1;
+                }
+                if let Ok(mut attempt) = self.state.https_attempt.lock() {
+                    *attempt = Some((secure.clone(), url));
+                }
+                frame.load_url(Some(&CefString::from(secure.as_str())));
+                return 1;
+            }
+            (url != "about:blank" && page_url(&url).is_none()).into()
         }
 
         fn resource_request_handler(
@@ -546,12 +1255,14 @@ wrap_keyboard_handler! {
             let Some(event) = event.filter(|event| event.type_ == KeyEventType::RAWKEYDOWN) else { return 0 };
             let ctrl = event.modifiers & sys::cef_event_flags_t::EVENTFLAG_CONTROL_DOWN.0 as u32 != 0;
             let alt = event.modifiers & sys::cef_event_flags_t::EVENTFLAG_ALT_DOWN.0 as u32 != 0;
+            let shift = event.modifiers & sys::cef_event_flags_t::EVENTFLAG_SHIFT_DOWN.0 as u32 != 0;
             let key = event.windows_key_code;
             // Find in page: Ctrl+F opens the bar, F3 / Shift+F3 step through matches.
             let find = (ctrl && key == 0x46) || key == 0x72;
-            if (ctrl && matches!(key, 0x09 | 0x2e | 0x4c | 0x54 | 0x57 | 0x4e | 0x48 | 0x4a | 0x50 | 0x52 | 0xbc))
+            if (ctrl && matches!(key, 0x09 | 0x2e | 0x4c | 0x54 | 0x57 | 0x4e | 0x48 | 0x4a | 0x50 | 0x52 | 0xbc | 0x44))
+                || (ctrl && shift && matches!(key, 0x4f | 0x41))
                 || (alt && matches!(key, 0x25 | 0x27))
-                || matches!(key, 0x74 | 0x7a)
+                || matches!(key, 0x74 | 0x7a | 0x7b)
                 || find
             {
                 self.state.post(Event::Shortcut { key, modifiers: event.modifiers });
@@ -782,4 +1493,258 @@ pub fn download_action(id: u32, action: DownloadAction) {
 pub fn clear_finished_downloads() {
     DOWNLOADS.with_borrow_mut(|downloads| downloads.retain(|(entry, _)| !entry.finished()));
     DOWNLOADS_VERSION.fetch_add(1, Relaxed);
+}
+
+/// Counts the cookies sent to `url` into `state.cookies`; the visitor is not called when there
+/// are none.
+fn count_cookies(host: &BrowserHost, url: &str, state: &Arc<State>) {
+    state.cookies.store(0, Relaxed);
+    if let Some(manager) = host
+        .request_context()
+        .and_then(|context| context.cookie_manager(None))
+    {
+        let mut visitor = CookieCounter::new(Arc::clone(state));
+        manager.visit_url_cookies(Some(&CefString::from(url)), 1, Some(&mut visitor));
+    }
+}
+
+wrap_cookie_visitor! {
+    struct CookieCounter { state: Arc<State> }
+    impl CookieVisitor {
+        fn visit(&self, _cookie: Option<&Cookie>, _count: i32, total: i32, _delete: Option<&mut i32>) -> i32 {
+            self.state.cookies.store(total.max(0) as u32, Relaxed);
+            0
+        }
+    }
+}
+
+/// A small text download made with Chromium's network stack; the UI polls [Fetch::result].
+pub struct Fetch {
+    state: Arc<Mutex<FetchState>>,
+    _request: Urlrequest,
+}
+
+#[derive(Default)]
+struct FetchState {
+    body: Vec<u8>,
+    done: Option<bool>,
+}
+
+const FETCH_LIMIT: usize = 1 << 20;
+
+impl Fetch {
+    /// `None` while loading, then the text, or `None` inside when the request failed.
+    pub fn result(&self) -> Option<Option<String>> {
+        let state = self.state.lock().ok()?;
+        state
+            .done
+            .map(|ok| ok.then(|| String::from_utf8_lossy(&state.body).into_owned()))
+    }
+}
+
+pub fn fetch(url: &str) -> Option<Fetch> {
+    let mut request = request_create()?;
+    request.set_url(Some(&CefString::from(url)));
+    request.set_method(Some(&CefString::from("GET")));
+    request.set_header_by_name(
+        Some(&CefString::from("User-Agent")),
+        Some(&CefString::from("Lume-Browser")),
+        1,
+    );
+    request.set_header_by_name(
+        Some(&CefString::from("Accept")),
+        Some(&CefString::from("application/vnd.github+json")),
+        1,
+    );
+    let state = Arc::new(Mutex::new(FetchState::default()));
+    let mut client = FetchClient::new(Arc::clone(&state));
+    let mut context = request_context_get_global_context();
+    let request = urlrequest_create(Some(&mut request), Some(&mut client), context.as_mut())?;
+    Some(Fetch {
+        state,
+        _request: request,
+    })
+}
+
+wrap_urlrequest_client! {
+    struct FetchClient { state: Arc<Mutex<FetchState>> }
+    impl UrlrequestClient {
+        fn on_download_data(&self, _request: Option<&mut Urlrequest>, data: *const u8, length: usize) {
+            if data.is_null() {
+                return;
+            }
+            if let Ok(mut state) = self.state.lock() && state.body.len() + length <= FETCH_LIMIT {
+                state.body.extend_from_slice(unsafe { std::slice::from_raw_parts(data, length) });
+            }
+        }
+
+        fn on_request_complete(&self, request: Option<&mut Urlrequest>) {
+            let ok = request.is_some_and(|request| {
+                request.request_status() == UrlrequestStatus::SUCCESS
+                    && request.response().is_some_and(|response| response.status() == 200)
+            });
+            if let Ok(mut state) = self.state.lock() {
+                state.done = Some(ok);
+            }
+        }
+    }
+}
+
+fn random_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(COUNTER.fetch_add(1, Relaxed));
+    hasher.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |time| time.as_nanos()),
+    );
+    let first = hasher.finish();
+    hasher.write_u64(first);
+    format!("{first:016x}{:016x}", hasher.finish())
+}
+
+/// Chromium pages Lume opens itself: the extensions page while extensions are on.
+pub fn internal_page(url: &str) -> bool {
+    extensions_enabled()
+        && (url == EXTENSIONS_PAGE
+            || url.starts_with("chrome://extensions/")
+            || url.starts_with("chrome-extension://"))
+}
+
+pub const EXTENSIONS_PAGE: &str = "chrome://extensions";
+
+pub fn set_https_only(enabled: bool) {
+    HTTPS_ONLY.store(enabled, Relaxed);
+}
+
+/// Lets this host open over HTTP for the rest of the session.
+pub fn allow_http(url: &str) {
+    if let Some(host) = site_settings::host_of(url)
+        && let Ok(mut allowed) = HTTP_ALLOWED.lock()
+    {
+        allowed.insert(host);
+    }
+}
+
+pub fn set_passwords(enabled: bool) {
+    PASSWORDS.store(enabled, Relaxed);
+}
+
+pub fn set_extensions(enabled: bool) {
+    EXTENSIONS.store(enabled, Relaxed);
+}
+
+pub fn extensions_enabled() -> bool {
+    EXTENSIONS.load(Relaxed)
+}
+
+/// The Chromium runtime style for new tabs: Chrome style runs extensions.
+pub fn runtime_style() -> RuntimeStyle {
+    if extensions_enabled() {
+        RuntimeStyle::CHROME
+    } else {
+        RuntimeStyle::ALLOY
+    }
+}
+
+fn is_local(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(host)) => {
+            host == "localhost"
+                || [".localhost", ".local", ".test", ".internal", ".lan"]
+                    .iter()
+                    .any(|suffix| host.ends_with(suffix))
+                || !host.contains('.')
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unique_local(),
+        None => true,
+    }
+}
+
+/// The HTTPS address to try instead of `address`, when HTTPS-only mode applies to it.
+fn https_upgrade(address: &str, enabled: bool) -> Option<String> {
+    if !enabled {
+        return None;
+    }
+    let mut url = url::Url::parse(address).ok()?;
+    if url.scheme() != "http" || is_local(&url) {
+        return None;
+    }
+    let host = url.host_str()?.to_owned();
+    if HTTP_ALLOWED
+        .lock()
+        .is_ok_and(|allowed| allowed.contains(&host))
+    {
+        return None;
+    }
+    url.set_scheme("https").ok()?;
+    if url.port() == Some(80) {
+        url.set_port(None).ok()?;
+    }
+    Some(url.into())
+}
+
+/// Makes Chromium delete cookies and site data when Lume closes, except for the hosts listed.
+pub fn set_clear_on_exit(enabled: bool) {
+    if let Some(context) = request_context_get_global_context() {
+        context.set_content_setting(
+            None,
+            None,
+            ContentSettingTypes::COOKIES,
+            if enabled {
+                ContentSettingValues::SESSION_ONLY
+            } else {
+                ContentSettingValues::DEFAULT
+            },
+        );
+    }
+}
+
+/// Keeps the data of `host` when Lume clears data on exit.
+pub fn keep_site_data(host: &str, keep: bool) {
+    if let Some(context) = request_context_get_global_context() {
+        for scheme in ["https", "http"] {
+            let url = CefString::from(format!("{scheme}://{host}/").as_str());
+            context.set_content_setting(
+                Some(&url),
+                Some(&url),
+                ContentSettingTypes::COOKIES,
+                if keep {
+                    ContentSettingValues::ALLOW
+                } else {
+                    ContentSettingValues::DEFAULT
+                },
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrades_only_public_http_addresses() {
+        assert_eq!(
+            https_upgrade("http://example.org:80/a?b", true).as_deref(),
+            Some("https://example.org/a?b")
+        );
+        assert_eq!(https_upgrade("http://example.org/", false), None);
+        assert_eq!(https_upgrade("https://example.org/", true), None);
+        for local in [
+            "http://localhost:8080/",
+            "http://127.0.0.1/",
+            "http://192.168.1.4/",
+            "http://[::1]/",
+            "http://printer/",
+            "http://app.test/",
+        ] {
+            assert_eq!(https_upgrade(local, true), None, "{local}");
+        }
+        allow_http("http://insecure.example/");
+        assert_eq!(https_upgrade("http://insecure.example/x", true), None);
+    }
 }

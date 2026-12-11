@@ -25,6 +25,7 @@ impl BrowserLayout {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "embedded-chromium"), allow(dead_code))]
 pub enum Switch {
     CenterAddress,
     MinimalAddress,
@@ -34,6 +35,14 @@ pub enum Switch {
     #[cfg(not(feature = "embedded-chromium"))]
     SaveMemory,
     Shortcuts,
+    BookmarksBar,
+    RestoreSession,
+    HttpsOnly,
+    ClearOnExit,
+    AutoSuspend,
+    Passwords,
+    CheckUpdates,
+    Extensions,
 }
 
 #[derive(Clone)]
@@ -46,6 +55,14 @@ pub struct Options {
     rounded: bool,
     blocking: bool,
     memory: bool,
+    bookmarks_bar: bool,
+    restore: bool,
+    https_only: bool,
+    clear_on_exit: bool,
+    auto_suspend: bool,
+    passwords: bool,
+    updates: bool,
+    extensions: bool,
 }
 
 impl Default for Options {
@@ -59,6 +76,14 @@ impl Default for Options {
             rounded: true,
             blocking: true,
             memory: true,
+            bookmarks_bar: false,
+            restore: false,
+            https_only: false,
+            clear_on_exit: false,
+            auto_suspend: false,
+            passwords: true,
+            updates: true,
+            extensions: false,
         }
     }
 }
@@ -74,6 +99,14 @@ impl Options {
             #[cfg(not(feature = "embedded-chromium"))]
             Switch::SaveMemory => self.memory,
             Switch::Shortcuts => false,
+            Switch::BookmarksBar => self.bookmarks_bar,
+            Switch::RestoreSession => self.restore,
+            Switch::HttpsOnly => self.https_only,
+            Switch::ClearOnExit => self.clear_on_exit,
+            Switch::AutoSuspend => self.auto_suspend,
+            Switch::Passwords => self.passwords,
+            Switch::CheckUpdates => self.updates,
+            Switch::Extensions => self.extensions,
         }
     }
 
@@ -87,6 +120,14 @@ impl Options {
             #[cfg(not(feature = "embedded-chromium"))]
             Switch::SaveMemory => &mut self.memory,
             Switch::Shortcuts => return,
+            Switch::BookmarksBar => &mut self.bookmarks_bar,
+            Switch::RestoreSession => &mut self.restore,
+            Switch::HttpsOnly => &mut self.https_only,
+            Switch::ClearOnExit => &mut self.clear_on_exit,
+            Switch::AutoSuspend => &mut self.auto_suspend,
+            Switch::Passwords => &mut self.passwords,
+            Switch::CheckUpdates => &mut self.updates,
+            Switch::Extensions => &mut self.extensions,
         };
         *value = !*value;
     }
@@ -120,6 +161,14 @@ impl Preferences {
                 rounded: read("rounded_frame", fallback.rounded),
                 blocking: read("blocking", fallback.blocking),
                 memory: read("memory_saver", fallback.memory),
+                bookmarks_bar: read("bookmarks_bar", fallback.bookmarks_bar),
+                restore: read("restore_session", fallback.restore),
+                https_only: read("https_only", fallback.https_only),
+                clear_on_exit: read("clear_on_exit", fallback.clear_on_exit),
+                auto_suspend: read("auto_suspend", fallback.auto_suspend),
+                passwords: read("offer_passwords", fallback.passwords),
+                updates: read("check_updates", fallback.updates),
+                extensions: read("chrome_extensions", fallback.extensions),
             },
             path,
         }
@@ -127,7 +176,7 @@ impl Preferences {
 
     pub fn save(&mut self, options: Options) -> io::Result<()> {
         let stored = json!({"layout": options.layout as usize, "new_tab": options.new_tab, "center_address": options.center, "minimal_address": options.minimal,
-            "progress": options.progress, "rounded_frame": options.rounded, "blocking": options.blocking, "memory_saver": options.memory});
+            "progress": options.progress, "rounded_frame": options.rounded, "blocking": options.blocking, "memory_saver": options.memory, "bookmarks_bar": options.bookmarks_bar, "restore_session": options.restore, "https_only": options.https_only, "clear_on_exit": options.clear_on_exit, "auto_suspend": options.auto_suspend, "offer_passwords": options.passwords, "check_updates": options.updates, "chrome_extensions": options.extensions});
         save_preference(&self.path, &serde_json::to_vec(&stored)?)?;
         self.options = options;
         Ok(())

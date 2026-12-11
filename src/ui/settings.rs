@@ -41,13 +41,19 @@ pub(super) enum Section {
     Import,
     ImportedBookmarks,
     ImportedHistory,
+    Permissions,
+    Bookmarks,
+    Passwords,
+    Sync,
 }
 
 impl Section {
-    pub const NAV: [Self; 14] = [
+    pub const NAV: [Self; 16] = [
         Self::Profiles,
         Self::Appearance,
         Self::Privacy,
+        Self::Passwords,
+        Self::Sync,
         Self::Performance,
         Self::Search,
         Self::DefaultBrowser,
@@ -83,6 +89,10 @@ impl Section {
             Import => ("Import browser data", "import", Glyph::Download),
             ImportedBookmarks => ("Imported bookmarks", "importedBookmarks", Glyph::Star),
             ImportedHistory => ("Imported history", "importedHistory", Glyph::History),
+            Permissions => ("Site permissions", "sitePermissions", Glyph::Shield),
+            Bookmarks => ("Bookmarks", "bookmarks", Glyph::Star),
+            Passwords => ("Passwords", "passwords", Glyph::Key),
+            Sync => ("Sync", "sync", Glyph::Sync),
         }
     }
 
@@ -110,6 +120,8 @@ impl Section {
                 Self::Import,
                 Self::ImportedBookmarks,
                 Self::ImportedHistory,
+                Self::Permissions,
+                Self::Bookmarks,
             ])
             .find(|section| section.path().eq_ignore_ascii_case(path))
     }
@@ -118,6 +130,7 @@ impl Section {
         match self {
             Self::Engines => Self::Search,
             Self::Import => Self::Profiles,
+            Self::Permissions => Self::Privacy,
             _ => self,
         }
     }
@@ -136,11 +149,24 @@ pub(super) enum Action {
     Reset,
     OpenHistory(usize),
     OpenSaved(usize),
+    ResetPermissions(usize),
     Import,
     ImportSource,
     ImportItem(Item),
     ImportedPage(usize),
     OpenImported(bool, usize),
+    OpenBookmark(usize),
+    BookmarkMenu(usize),
+    CopyPassword(usize),
+    RemovePassword(usize),
+    AllowPasswordOffers(usize),
+    SyncFolder,
+    SyncNow,
+    SyncStop,
+    #[cfg_attr(not(feature = "embedded-chromium"), allow(dead_code))]
+    CheckUpdates,
+    #[cfg_attr(not(feature = "embedded-chromium"), allow(dead_code))]
+    OpenExtensions,
 }
 
 struct Tile {
@@ -160,6 +186,8 @@ enum Control {
     ImportSource,
     ImportCheck(Item, bool, bool),
     ImportActions(bool),
+    /// A row with its own action and a button: (button label, row action, button action).
+    Entry(&'static str, Action, Action),
 }
 
 impl Tile {
@@ -222,6 +250,7 @@ fn groups(app: &App) -> Vec<Group> {
                 vec![
                     Tile::new("", "", Layouts),
                     Tile::toggle("Center the address bar", "", Switch::CenterAddress),
+                    Tile::toggle("Show bookmarks bar", "", Switch::BookmarksBar),
                     Tile::toggle(
                         "Simplify the address bar URL",
                         "Show only the domain when the address bar is inactive",
@@ -296,10 +325,28 @@ fn groups(app: &App) -> Vec<Group> {
                     Glyph::Trash,
                     Action::ClearData,
                 ),
+                link(
+                    "Site permissions",
+                    "Camera, microphone, location, and notifications",
+                    Glyph::Shield,
+                    Action::Section(Permissions),
+                ),
                 Tile::toggle(
                     "Ad and tracker blocking",
                     "Use Brave's engine with EasyList and EasyPrivacy in new tabs",
                     Switch::Blocking,
+                ),
+                #[cfg(feature = "embedded-chromium")]
+                Tile::toggle(
+                    "Always use secure connections",
+                    "Open sites over HTTPS and warn before loading an insecure page",
+                    Switch::HttpsOnly,
+                ),
+                #[cfg(feature = "embedded-chromium")]
+                Tile::toggle(
+                    "Clear cookies and site data when Lume closes",
+                    "Sites you keep from the shield menu stay signed in",
+                    Switch::ClearOnExit,
                 ),
             ],
         )],
@@ -310,6 +357,12 @@ fn groups(app: &App) -> Vec<Group> {
                 text(
                     "Chromium",
                     "Browser memory is managed by the Chromium engine",
+                ),
+                #[cfg(feature = "embedded-chromium")]
+                Tile::toggle(
+                    "Suspend inactive tabs",
+                    "Unload tabs unused for 30 minutes, except pinned or playing tabs",
+                    Switch::AutoSuspend,
                 ),
                 #[cfg(not(feature = "embedded-chromium"))]
                 Tile::toggle(
@@ -405,9 +458,10 @@ fn groups(app: &App) -> Vec<Group> {
         Startup => vec![Group::new(
             "On startup",
             vec![
-                text(
-                    "Open the new tab page",
-                    "Lume starts with the address bar ready for a search",
+                Tile::toggle(
+                    "Continue where you left off",
+                    "Reopen the last window's tabs; each loads when you select it",
+                    Switch::RestoreSession,
                 ),
                 Tile::toggle("Show shortcuts", "", Switch::Shortcuts),
             ],
@@ -448,23 +502,191 @@ fn groups(app: &App) -> Vec<Group> {
                 Button("Reset", Action::Reset),
             )],
         )],
-        Extensions => vec![Group::new(
-            "Extensions",
-            vec![link(
+        Extensions => {
+            #[cfg_attr(not(feature = "embedded-chromium"), allow(unused_mut))]
+            let mut rows = vec![link(
                 "Ad and tracker blocking",
                 "Brave's blocking engine built into Lume",
                 Glyph::Shield,
                 Action::Section(Privacy),
-            )],
-        )],
+            )];
+            #[cfg(feature = "embedded-chromium")]
+            {
+                rows.push(Tile::toggle(
+                    "Chrome extensions (experimental)",
+                    "Uses Chromium's extension support after a restart; some may not work",
+                    Switch::Extensions,
+                ));
+                if crate::chromium::extensions_enabled() {
+                    rows.push(Tile::new(
+                        "Manage extensions",
+                        "Load unpacked extensions or turn them on and off",
+                        Button("Open", Action::OpenExtensions),
+                    ));
+                }
+            }
+            vec![Group::new("Extensions", rows)]
+        }
+        Passwords => {
+            let mut options = vec![Tile::toggle(
+                "Offer to save passwords",
+                "Passwords are encrypted with your Windows account",
+                Switch::Passwords,
+            )];
+            if app.private {
+                options = vec![text("Private windows don't save passwords", "")];
+            }
+            let logins = crate::passwords::logins();
+            let saved = if logins.is_empty() {
+                vec![text(
+                    "No saved passwords",
+                    "Lume offers to save a password after you sign in",
+                )]
+            } else {
+                logins
+                    .iter()
+                    .enumerate()
+                    .map(|(index, login)| Tile {
+                        icon: Some(Glyph::Key),
+                        ..Tile::new(
+                            login.origin.as_str(),
+                            format!(
+                                "{} · click to copy the password",
+                                if login.username.is_empty() {
+                                    "No username"
+                                } else {
+                                    &login.username
+                                }
+                            ),
+                            Entry(
+                                "Remove",
+                                Action::CopyPassword(index),
+                                Action::RemovePassword(index),
+                            ),
+                        )
+                    })
+                    .collect()
+            };
+            let mut groups = vec![
+                Group::new("Passwords", options),
+                Group::new("Saved passwords", saved),
+            ];
+            let never = crate::passwords::never_sites();
+            if !never.is_empty() {
+                groups.push(Group::new(
+                    "Never saved",
+                    never
+                        .iter()
+                        .enumerate()
+                        .map(|(index, origin)| {
+                            Tile::new(
+                                origin.as_str(),
+                                "",
+                                Button("Remove", Action::AllowPasswordOffers(index)),
+                            )
+                        })
+                        .collect(),
+                ));
+            }
+            groups
+        }
+        Sync => {
+            let settings = crate::sync::settings(&app.directory);
+            let rows = match &settings.folder {
+                _ if app.private => vec![text("Private windows don't sync", "")],
+                Some(folder) => vec![
+                    Tile::new(
+                        "Sync folder",
+                        folder.display().to_string(),
+                        Button("Change", Action::SyncFolder),
+                    ),
+                    Tile::new(
+                        "Sync bookmarks and history now",
+                        if settings.last_sync > 0 {
+                            format!(
+                                "Last synced {}",
+                                crate::history::describe_time(settings.last_sync)
+                            )
+                        } else {
+                            "Not synced yet".to_string()
+                        },
+                        Button("Sync", Action::SyncNow),
+                    ),
+                    Tile::new(
+                        "Stop syncing",
+                        "Your data stays on this device",
+                        Button("Stop", Action::SyncStop),
+                    ),
+                ],
+                None => vec![Tile::new(
+                    "Choose a sync folder",
+                    "Pick a folder that OneDrive, Dropbox or Syncthing keeps in step",
+                    Button("Choose", Action::SyncFolder),
+                )],
+            };
+            vec![Group::new("Sync bookmarks and history", rows)]
+        }
         About => vec![Group::new(
             "About Lume",
             vec![
                 text("Lume", "Native Rust browser for Windows"),
                 text("Version", env!("CARGO_PKG_VERSION")),
                 text("Ad blocking", "adblock-rust, EasyList, and EasyPrivacy"),
+                #[cfg(feature = "embedded-chromium")]
+                Tile::toggle(
+                    "Check for updates",
+                    "Look for a new release on GitHub once a day; nothing installs by itself",
+                    Switch::CheckUpdates,
+                ),
+                #[cfg(feature = "embedded-chromium")]
+                Tile::new(
+                    match &app.update_version {
+                        Some(version) => format!("Lume {version} is available"),
+                        None => "Check now".to_string(),
+                    },
+                    "",
+                    Button(
+                        if app.update_version.is_some() {
+                            "Open"
+                        } else {
+                            "Check"
+                        },
+                        Action::CheckUpdates,
+                    ),
+                ),
             ],
         )],
+        Permissions => {
+            let sites = if app.private {
+                Vec::new()
+            } else {
+                crate::site_permissions::sites()
+            };
+            let tiles = if app.private {
+                vec![text(
+                    "Private windows don't remember site permissions",
+                    "Sites ask again each time",
+                )]
+            } else if sites.is_empty() {
+                vec![text(
+                    "No site permissions yet",
+                    "Sites you allow or block appear here",
+                )]
+            } else {
+                sites
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (origin, kinds))| {
+                        Tile::new(
+                            origin.as_str(),
+                            crate::site_permissions::summary(kinds),
+                            Button("Reset", Action::ResetPermissions(index)),
+                        )
+                    })
+                    .collect()
+            };
+            vec![Group::new("Site permissions", tiles)]
+        }
         History if !app.private => {
             let mut groups = vec![Group::new(
                 "History",
@@ -555,6 +777,53 @@ fn groups(app: &App) -> Vec<Group> {
                 );
             }
             vec![Group::new("History", entries)]
+        }
+        Bookmarks => {
+            let mut options = vec![Tile::toggle(
+                "Show bookmarks bar",
+                "Keep your bookmarks under the address bar",
+                Switch::BookmarksBar,
+            )];
+            if !app.private {
+                options.push(link(
+                    "Imported bookmarks",
+                    "",
+                    Glyph::Star,
+                    Action::Section(ImportedBookmarks),
+                ));
+            }
+            let saved = if app.private {
+                vec![text(
+                    "Private windows don't keep bookmarks",
+                    "Open a normal window to add or change bookmarks",
+                )]
+            } else if app.bookmarks.is_empty() {
+                vec![text(
+                    "No bookmarks yet",
+                    "Press Ctrl+D or click the star in the address bar to bookmark a page",
+                )]
+            } else {
+                app.bookmarks
+                    .iter()
+                    .enumerate()
+                    .map(|(index, entry)| Tile {
+                        icon: Some(Glyph::Star),
+                        ..Tile::new(
+                            &entry.name,
+                            entry.description(),
+                            Entry(
+                                "Edit",
+                                Action::OpenBookmark(index),
+                                Action::BookmarkMenu(index),
+                            ),
+                        )
+                    })
+                    .collect()
+            };
+            vec![
+                Group::new("Bookmarks", options),
+                Group::new("Saved bookmarks", saved),
+            ]
         }
         ImportedBookmarks | ImportedHistory => {
             const PAGE_SIZE: usize = 100;
@@ -806,6 +1075,13 @@ impl View {
                 }
                 result = match tile.control {
                     Control::Link(action) | Control::Button(_, action) => Some(action),
+                    Control::Entry(_, open, button) => Some(
+                        if x >= area.right - self.s(100) && x <= area.right - self.s(20) {
+                            button
+                        } else {
+                            open
+                        },
+                    ),
                     Control::SearchChoice => Some(Action::SearchEngine),
                     Control::ImportSource => Some(Action::ImportSource),
                     Control::Toggle(field) => Some(Action::Toggle(field)),
@@ -1020,7 +1296,7 @@ impl View {
                 );
             let left_controls = matches!(
                 row.control,
-                Control::Button(..) | Control::Toggle(_) | Control::Link(_)
+                Control::Button(..) | Control::Toggle(_) | Control::Link(_) | Control::Entry(..)
             );
             let right = card.right - s(if left_controls { 98 } else { 21 });
             if let Some(icon) = row.icon {
@@ -1128,6 +1404,9 @@ impl View {
                     SUBTEXT,
                 ),
                 Control::Button(label, _) => {
+                    self.button(dc, theme, label, area, area.top + height / 2)
+                }
+                Control::Entry(label, ..) => {
                     self.button(dc, theme, label, area, area.top + height / 2)
                 }
                 Control::ImportCheck(_, available, checked) => {

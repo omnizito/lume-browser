@@ -129,7 +129,7 @@ impl App {
         self.request_memory_panel(page);
     }
 
-    fn suspend_tab(&mut self, id: u64) {
+    pub(super) fn suspend_tab(&mut self, id: u64) {
         if self.tabs[self.active].id == id {
             return;
         }

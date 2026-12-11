@@ -16,15 +16,26 @@ mod icon_paths;
 mod import_data;
 #[cfg(feature = "embedded-chromium")]
 mod memory;
+#[cfg_attr(not(feature = "embedded-chromium"), allow(dead_code))]
+mod page_scripts;
+#[cfg_attr(not(feature = "embedded-chromium"), allow(dead_code))]
+mod passwords;
 mod preferences;
 mod search;
 mod shortcuts;
 mod site_icons;
+#[cfg_attr(not(feature = "embedded-chromium"), allow(dead_code))]
+mod site_permissions;
+#[cfg_attr(not(feature = "embedded-chromium"), allow(dead_code))]
+mod site_settings;
+mod sync;
 #[cfg(windows)]
 mod ui;
 #[cfg(target_os = "linux")]
 #[path = "linux_ui.rs"]
 mod ui;
+#[cfg_attr(not(feature = "embedded-chromium"), allow(dead_code))]
+mod updates;
 mod workspaces;
 
 pub fn run() -> i32 {

@@ -31,6 +31,7 @@ impl Tab {
                 .and_then(|url| web_url(&url))
                 .map(Into::into)
                 .or_else(|| self.split_url.borrow().clone()),
+            pinned: false,
         }
     }
 }
@@ -230,10 +231,19 @@ impl Browser {
                     }
                 }
                 Event::SiteIconChanged => self.refresh_suggestion_icons(),
+                Event::Permission(request) => self.ask_permission(request),
+                Event::ContextMenu(menu) => match tab.split.borrow().as_ref() {
+                    Some(view) => self.show_context_menu(menu, &view.widget),
+                    None => crate::chromium::answer_context_menu(menu, None),
+                },
+                Event::Copy(text) => self.copy_text(&text),
+                Event::Search(text) => self.search_web(&text),
                 Event::Open(url) => {
                     self.add_tab(false);
                     self.navigate(&url);
                 }
+                // Lume's Windows-only features; these never reach the Linux window.
+                Event::InsecureFallback(_) | Event::Notice(_) | Event::Password { .. } => {}
                 Event::Shortcut { key, modifiers } => {
                     if !self
                         .current()
@@ -247,6 +257,9 @@ impl Browser {
                         (true, 0x46) => self.open_find(),
                         (false, 0x72) => self.find_step(!shift),
                         (true, 0x4c) => self.focus_address(),
+                        (true, 0x54) if shift => self.reopen_closed_tab(),
+                        (true, 0x44) => self.report(self.toggle_bookmark()),
+                        (true, 0x4f) => self.report(self.show_bookmarks()),
                         (true, 0x54) => {
                             self.add_tab(false);
                             self.focus_address();
@@ -261,6 +274,7 @@ impl Browser {
                                     (true, 0x52) | (false, 0x74) => view.reload(),
                                     (false, 0x25) => view.go_back(),
                                     (false, 0x27) => view.go_forward(),
+                                    (false, 0x7b) => view.page.toggle_dev_tools(),
                                     _ => {}
                                 }
                             }
@@ -318,7 +332,11 @@ impl Browser {
             .filter(|tab| !tab.settings)
             .map(|tab| tab.snapshot())
             .collect();
-        Session { tabs, active }
+        Session {
+            tabs,
+            active,
+            workspace: None,
+        }
     }
 
     pub(super) fn save_current_workspace(&self) -> Result<()> {

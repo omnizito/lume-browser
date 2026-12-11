@@ -10,6 +10,15 @@ pub fn web_url(input: &str) -> Option<Url> {
     })
 }
 
+/// A web address, or `view-source:` followed by one, as a page may load it.
+#[cfg_attr(not(feature = "embedded-chromium"), allow(dead_code))]
+pub fn page_url(input: &str) -> Option<String> {
+    match input.strip_prefix("view-source:") {
+        Some(rest) => web_url(rest).map(|url| format!("view-source:{url}")),
+        None => web_url(input).map(String::from),
+    }
+}
+
 pub fn interpret_address(input: &str, engine: SearchEngine) -> Option<Url> {
     let input = input.trim();
     if input.is_empty() {

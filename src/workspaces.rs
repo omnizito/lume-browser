@@ -18,6 +18,8 @@ pub struct SavedTab {
     pub url: String,
     pub title: String,
     pub split: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 impl SavedTab {
@@ -33,6 +35,48 @@ impl SavedTab {
 pub struct Session {
     pub tabs: Vec<SavedTab>,
     pub active: usize,
+    /// The workspace the window showed, for the restored session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+}
+
+/// The windows open when Lume last closed, for "Continue where you left off".
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct LastSession {
+    pub windows: Vec<Session>,
+}
+
+impl LastSession {
+    fn file(directory: &Path) -> PathBuf {
+        directory.join("session.json")
+    }
+
+    pub fn load(directory: &Path) -> Self {
+        let mut session: Self = fs::read(Self::file(directory))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        session.windows.truncate(MAX_WORKSPACES);
+        for window in &mut session.windows {
+            window.tabs.truncate(MAX_TABS);
+            for tab in &mut window.tabs {
+                tab.validate();
+            }
+            let active = window.tabs.get(window.active).map(|tab| tab.url.clone());
+            window.tabs.retain(|tab| !tab.url.is_empty());
+            window.active = active
+                .and_then(|url| window.tabs.iter().position(|tab| tab.url == url))
+                .unwrap_or(0);
+        }
+        session.windows.retain(|window| !window.tabs.is_empty());
+        session
+    }
+
+    pub fn save(&self, directory: &Path) -> Result<()> {
+        save_preference(&Self::file(directory), &serde_json::to_vec(self)?)?;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -168,8 +212,10 @@ mod tests {
                 url: "https://example.com/left".into(),
                 title: "Left".into(),
                 split: Some("https://example.com/right".into()),
+                pinned: true,
             }],
             active: 0,
+            workspace: None,
         };
         assert_eq!(
             store.save_new(" Projects ", session.clone()).unwrap(),
@@ -197,8 +243,10 @@ mod tests {
                         url: "file:///private.txt".into(),
                         split: Some("javascript:alert(1)".into()),
                         title: "An invalid page".into(),
+                        pinned: false,
                     }],
                     active: 8,
+                    workspace: None,
                 },
             )
             .unwrap();
@@ -206,5 +254,35 @@ mod tests {
         assert_eq!(saved[0].session.active, 0);
         assert!(saved[0].session.tabs[0].url.is_empty());
         assert!(saved[0].session.tabs[0].split.is_none());
+    }
+
+    #[test]
+    fn restores_the_last_session_without_invalid_tabs() {
+        let directory = tempfile::tempdir().unwrap();
+        let tab = |url: &str, pinned| SavedTab {
+            url: url.into(),
+            title: String::new(),
+            split: None,
+            pinned,
+        };
+        LastSession {
+            windows: vec![Session {
+                tabs: vec![
+                    tab("javascript:void(0)", false),
+                    tab("https://a.example/", true),
+                    tab("https://b.example/", false),
+                ],
+                active: 2,
+                workspace: Some("Work".into()),
+            }],
+        }
+        .save(directory.path())
+        .unwrap();
+        let restored = LastSession::load(directory.path());
+        let window = &restored.windows[0];
+        assert_eq!(window.tabs.len(), 2);
+        assert!(window.tabs[0].pinned);
+        assert_eq!(window.tabs[window.active].url, "https://b.example/");
+        assert_eq!(window.workspace.as_deref(), Some("Work"));
     }
 }

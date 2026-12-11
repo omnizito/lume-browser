@@ -93,6 +93,58 @@ pub fn add_open_tabs(
     }
 }
 
+/// Text in the address bar that turns it into a search of open and saved tabs.
+pub const TAB_SEARCH: &str = "@tabs ";
+
+/// Rows for a tab search: open tabs first (`Kind::OpenTab`), then tabs saved in workspaces
+/// (`Kind::History`, with the workspace in the detail).
+pub fn tab_search(
+    input: &str,
+    open: impl IntoIterator<Item = (String, String)>,
+    saved: impl IntoIterator<Item = (String, String, String)>,
+) -> Option<Vec<Suggestion>> {
+    let query = input
+        .strip_prefix(TAB_SEARCH.trim_end())?
+        .trim()
+        .to_lowercase();
+    let matches = |title: &str, url: &str| {
+        query.is_empty()
+            || title.to_lowercase().contains(&query)
+            || url.to_lowercase().contains(&query)
+    };
+    let mut seen = HashSet::new();
+    let mut rows = Vec::new();
+    for (title, url) in open {
+        if web_url(&url).is_some() && matches(&title, &url) && seen.insert(url.clone()) {
+            rows.push(Suggestion {
+                detail: display_address(&url),
+                title,
+                url,
+                kind: Kind::OpenTab,
+            });
+        }
+    }
+    for (space, title, url) in saved {
+        if web_url(&url).is_some() && matches(&title, &url) && seen.insert(url.clone()) {
+            rows.push(Suggestion {
+                detail: format!("{space} · {}", display_address(&url)),
+                title,
+                url,
+                kind: Kind::History,
+            });
+        }
+    }
+    rows.truncate(12);
+    if rows.is_empty() {
+        rows.push(Suggestion {
+            title: "No matching tabs".into(),
+            detail: String::new(),
+            url: String::new(),
+            kind: Kind::Search,
+        });
+    }
+    Some(rows)
+}
 fn display_address(url: &str) -> String {
     url.split_once("://")
         .map_or(url, |(_, address)| address)
@@ -268,7 +320,7 @@ impl Sources {
                 },
             ));
         };
-        for bookmark in &self.saved.bookmarks {
+        for bookmark in self.recent.bookmarks.iter().chain(&self.saved.bookmarks) {
             add(
                 &bookmark.name,
                 &bookmark.url,
@@ -322,6 +374,24 @@ fn starter_site(query: &str) -> Option<Suggestion> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn searches_open_and_saved_tabs() {
+        let open = [(
+            "Rust docs".to_string(),
+            "https://doc.rust-lang.org/".to_string(),
+        )];
+        let saved = [(
+            "Work".to_string(),
+            "Mail".to_string(),
+            "https://mail.example/".to_string(),
+        )];
+        let rows = tab_search("@tabs mail", open.clone(), saved.clone()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].detail.starts_with("Work"));
+        assert_eq!(tab_search("@tabs", open, saved).unwrap().len(), 2);
+        assert!(tab_search("rust", [], []).is_none());
+    }
     use crate::import_data::Entry;
 
     #[test]

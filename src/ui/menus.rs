@@ -14,10 +14,6 @@ use super::{
 };
 #[cfg(not(feature = "embedded-chromium"))]
 use crate::browser::{ContextEntry, PageMenu};
-use crate::{
-    address::web_url,
-    shortcuts::{Shortcut, Shortcuts},
-};
 
 const NEW_TAB: u32 = 1;
 const NEW_WINDOW: u32 = 2;
@@ -45,6 +41,20 @@ const OPEN_SPLIT: u32 = 23;
 const CLOSE_SPLIT: u32 = 24;
 #[cfg(feature = "embedded-chromium")]
 const MEMORY_PANEL: u32 = 25;
+const REOPEN_TAB: u32 = 26;
+const BOOKMARKS_BAR: u32 = 28;
+const MANAGE_BOOKMARKS: u32 = 29;
+const READER: u32 = 30;
+const PICTURE_IN_PICTURE: u32 = 31;
+const SEARCH_TABS: u32 = 32;
+const UPDATE: u32 = 33;
+const PASSWORDS: u32 = 34;
+const SYNC: u32 = 35;
+#[cfg(feature = "embedded-chromium")]
+/// Site commands from the shield menu, see App::run_site_action.
+const SITE_ACTIONS: std::ops::RangeInclusive<u32> = 40..=42;
+#[cfg(feature = "embedded-chromium")]
+const DEV_TOOLS: u32 = 27;
 const HISTORY_ENTRY: u32 = 100;
 const BOOKMARK_ENTRY: u32 = 200;
 const CLIPBOARD_UNICODE_TEXT: u32 = 13;
@@ -58,7 +68,11 @@ impl App {
             .page
             .as_ref()
             .map_or(100, |page| (page.zoom() * 100.0).round() as u16);
-        let mut history = vec![Row::item(HISTORY, "Session history", History, "Ctrl+H")];
+        let mut history = vec![
+            Row::item(HISTORY, "History", History, "Ctrl+H"),
+            Row::item(REOPEN_TAB, "Reopen closed tab", Tab, "Ctrl+Shift+T")
+                .disabled(self.closed_tabs.is_empty()),
+        ];
         history.extend(
             self.history
                 .iter()
@@ -69,9 +83,33 @@ impl App {
                     Row::item(HISTORY_ENTRY + index as u32, &page.name, History, "")
                 }),
         );
+        let bookmarked = self.is_bookmarked(&current.url);
+        let can_bookmark = can_use_page && !self.private && !current.settings;
         let mut bookmarks = vec![
-            Row::item(ADD_BOOKMARK, "Bookmark this page", Star, "")
-                .disabled(!can_use_page || self.private),
+            Row::item(
+                ADD_BOOKMARK,
+                if bookmarked {
+                    "Remove bookmark"
+                } else {
+                    "Bookmark this page"
+                },
+                Star,
+                "Ctrl+D",
+            )
+            .disabled(!can_bookmark),
+            Row::Item {
+                label: "Show bookmarks bar".into(),
+                hint: String::new(),
+                icon: self
+                    .preferences
+                    .options
+                    .enabled(crate::preferences::Switch::BookmarksBar)
+                    .then_some(Check),
+                action: BOOKMARKS_BAR,
+                enabled: !self.private,
+                submenu: Vec::new(),
+            },
+            Row::item(MANAGE_BOOKMARKS, "Manage bookmarks", Star, "Ctrl+Shift+O"),
         ];
         if !self.private {
             bookmarks.push(Row::item(
@@ -81,15 +119,10 @@ impl App {
                 "",
             ));
         }
-        bookmarks.extend(
-            self.shortcuts
-                .entries
-                .iter()
-                .enumerate()
-                .map(|(index, link)| {
-                    Row::item(BOOKMARK_ENTRY + index as u32, &link.name, Star, "")
-                }),
-        );
+        if !self.bookmarks.is_empty() {
+            bookmarks.push(Row::Divider);
+        }
+        bookmarks.extend(self.bar_rows(0, 30));
         let rows = vec![
             Row::item(NEW_TAB, "New tab", Tab, "Ctrl+T"),
             Row::item(NEW_WINDOW, "New window", Window, "Ctrl+N"),
@@ -111,6 +144,7 @@ impl App {
             )
             .disabled(!can_use_page),
             Row::item(CLOSE_SPLIT, "Close split view", Close, "").disabled(current.split.is_none()),
+            Row::item(SEARCH_TABS, "Search tabs…", Find, "Ctrl+Shift+A"),
             Row::item(EXTENSIONS, "Extensions", Extensions, ""),
             Row::item(CLEAR, "Clear browsing data…", Trash, "Ctrl+Shift+Del"),
             Row::Divider,
@@ -130,27 +164,62 @@ impl App {
                 Share,
                 vec![
                     Row::item(COPY, "Copy link", Share, "").disabled(!can_use_page),
-                    Row::item(ADD_BOOKMARK, "Bookmark this page", Star, "")
-                        .disabled(!can_use_page || self.private),
+                    Row::item(
+                        ADD_BOOKMARK,
+                        if bookmarked {
+                            "Remove bookmark"
+                        } else {
+                            "Bookmark this page"
+                        },
+                        Star,
+                        "Ctrl+D",
+                    )
+                    .disabled(!can_bookmark),
                 ],
             ),
             Row::submenu(
                 "More tools",
                 Tools,
                 vec![
+                    Row::item(READER, "Reader mode", Book, "").disabled(!can_use_page),
+                    Row::item(
+                        PICTURE_IN_PICTURE,
+                        "Picture in picture",
+                        PictureInPicture,
+                        "",
+                    )
+                    .disabled(!can_use_page),
+                    Row::item(PASSWORDS, "Passwords", Key, "").disabled(self.private),
+                    Row::item(SYNC, "Sync", Sync, "").disabled(self.private),
+                    Row::Divider,
                     Row::item(PERFORMANCE, "Performance", Speed, ""),
                     #[cfg(feature = "embedded-chromium")]
                     Row::item(MEMORY_PANEL, "Memory panel", Speed, ""),
                     Row::item(RELOAD, "Reload page", Reset, "Ctrl+R").disabled(!can_use_page),
+                    #[cfg(feature = "embedded-chromium")]
+                    Row::item(DEV_TOOLS, "Developer tools", Tools, "F12").disabled(!can_use_page),
                     Row::Divider,
                     Row::item(EXIT, "Exit", Power, ""),
                 ],
             ),
             Row::Divider,
+            Row::item(
+                UPDATE,
+                format!(
+                    "Update available: {}",
+                    self.update_version.as_deref().unwrap_or_default()
+                ),
+                Download,
+                "",
+            ),
             Row::item(ABOUT, "About Lume", Info, ""),
             Row::item(APPEARANCE, "Customize Lume", Edit, ""),
             Row::item(SETTINGS, "Settings", Settings, ""),
         ];
+        let mut rows = rows;
+        if self.update_version.is_none() {
+            rows.retain(|row| !matches!(row, Row::Item { action: UPDATE, .. }));
+        }
         self.run_menu_choice(popup::show(self.window, area, rows, 318))
     }
 
@@ -170,7 +239,13 @@ impl App {
             Row::Divider,
             Row::item(PROTECTION, "Protection settings", Glyph::Settings, ""),
         ];
-        let choice = popup::show(self.window, area, items, 282);
+        #[cfg(feature = "embedded-chromium")]
+        let items = {
+            let mut items = items;
+            items.extend(self.site_rows());
+            items
+        };
+        let choice = popup::show(self.window, area, items, 300);
         if let Err(error) = self.run_menu_choice(choice) {
             super::show_error(&format!("{error:#}"));
         }
@@ -233,14 +308,18 @@ impl App {
             return Ok(false);
         };
         let index = tab.index;
-        let rows = vec![
+        let mut rows = vec![
             Row::item(1, "New tab", Glyph::Tab, "Ctrl+T"),
             Row::item(2, "Reload", Glyph::Reset, "Ctrl+R")
                 .disabled(self.tabs[index].page.is_none()),
             Row::Divider,
+        ];
+        rows.extend(self.tab_menu_rows(index));
+        rows.extend([
+            Row::Divider,
             Row::item(3, "Close tab", Glyph::Tab, "Ctrl+W"),
             Row::item(4, "Close other tabs", Glyph::Tab, "").disabled(self.tabs.len() == 1),
-        ];
+        ]);
         match popup::show(
             self.window,
             paint::rect(x, y, x + self.theme.s(260), y + 3),
@@ -253,6 +332,7 @@ impl App {
                 self.key(KeyCommand::Reload)?;
             }
             Some(Choice::Item(3)) => self.close_tab(index),
+            Some(Choice::Item(action @ 10..=11)) => self.run_tab_menu(index, action),
             Some(Choice::Item(4)) => {
                 self.switch(index);
                 let keep = self.tabs.remove(self.active);
@@ -289,12 +369,41 @@ impl App {
                 #[cfg(feature = "embedded-chromium")]
                 MEMORY_PANEL => self.request_memory_panel(0),
                 HISTORY => self.key(KeyCommand::History)?,
+                REOPEN_TAB => self.key(KeyCommand::ReopenTab)?,
+                #[cfg(feature = "embedded-chromium")]
+                DEV_TOOLS => self.key(KeyCommand::DevTools)?,
                 DOWNLOADS => self.show_downloads()?,
                 CLEAR => self.clear_browsing_data()?,
                 PRINT => self.key(KeyCommand::Print)?,
                 ADDRESS => self.focus_address(),
                 COPY => self.copy_current_address()?,
-                ADD_BOOKMARK => self.bookmark_current_page()?,
+                ADD_BOOKMARK => self.key(KeyCommand::Bookmark)?,
+                BOOKMARKS_BAR => self.settings_action(
+                    super::settings::Action::Toggle(crate::preferences::Switch::BookmarksBar),
+                    self.layout().menu,
+                )?,
+                MANAGE_BOOKMARKS => self.key(KeyCommand::Bookmarks)?,
+                SEARCH_TABS => self.start_tab_search(),
+                READER | PICTURE_IN_PICTURE => {
+                    if let Some(page) = &self.tabs[self.active].page {
+                        if action == READER {
+                            page.toggle_reader();
+                        } else {
+                            page.picture_in_picture();
+                        }
+                    }
+                }
+                UPDATE => self.update_clicked(),
+                PASSWORDS | SYNC => {
+                    self.settings_section = if action == PASSWORDS {
+                        SettingsSection::Passwords
+                    } else {
+                        SettingsSection::Sync
+                    };
+                    self.open_settings_tab();
+                }
+                #[cfg(feature = "embedded-chromium")]
+                n if SITE_ACTIONS.contains(&n) => self.run_site_action(n)?,
                 RELOAD => self.key(KeyCommand::Reload)?,
                 EXIT => {
                     unsafe { PostMessageW(self.window, WM_CLOSE, 0, 0) };
@@ -322,12 +431,7 @@ impl App {
                         self.load(&url)?;
                     }
                 }
-                n if n >= BOOKMARK_ENTRY => {
-                    if let Some(entry) = self.shortcuts.entries.get((n - BOOKMARK_ENTRY) as usize) {
-                        let url = entry.url.clone();
-                        self.load(url.as_str())?;
-                    }
-                }
+                n if n >= BOOKMARK_ENTRY => self.open_bookmark((n - BOOKMARK_ENTRY) as usize)?,
                 _ => {}
             },
             _ => {}
@@ -335,30 +439,37 @@ impl App {
         Ok(())
     }
 
-    fn bookmark_current_page(&mut self) -> Result<()> {
-        if self.private {
-            return Ok(());
-        }
-        let tab = &self.tabs[self.active];
-        if let Some(url) = web_url(&tab.url)
-            && !self.shortcuts.entries.iter().any(|entry| entry.url == url)
-        {
-            ensure!(
-                self.shortcuts.entries.len() < Shortcuts::LIMIT,
-                "Remove a shortcut before saving another bookmark"
-            );
-            let mut entries = self.shortcuts.entries.clone();
-            entries.push(Shortcut {
-                name: tab.title.clone(),
-                url,
-            });
-            self.shortcuts.update(true, entries)?;
-        }
-        Ok(())
+    /// Lists the bookmarks that do not fit on the bookmarks bar.
+    pub(super) fn show_more_bookmarks(&mut self, area: RECT, shown: usize) -> Result<()> {
+        let rows = self.bar_rows(shown, 40);
+        self.run_menu_choice(popup::show(self.window, area, rows, 282))
+    }
+
+    /// Menu rows for the bookmarks bar items from `skip`: bookmarks, and folders as submenus.
+    fn bar_rows(&self, skip: usize, limit: usize) -> Vec<Row> {
+        self.bar_items()
+            .into_iter()
+            .skip(skip)
+            .take(limit)
+            .map(|(label, item)| match item {
+                super::extras::BarItem::Bookmark(index) => {
+                    Row::item(BOOKMARK_ENTRY + index as u32, label, Glyph::Globe, "")
+                }
+                super::extras::BarItem::Folder(folder) => Row::submenu(
+                    label,
+                    Glyph::Folder,
+                    self.folder_rows(&folder, BOOKMARK_ENTRY),
+                ),
+            })
+            .collect()
     }
 
     fn copy_current_address(&self) -> Result<()> {
-        let text = wide(&self.tabs[self.active].url);
+        self.copy_text(&self.tabs[self.active].url)
+    }
+
+    pub(super) fn copy_text(&self, text: &str) -> Result<()> {
+        let text = wide(text);
         let bytes = text.len() * size_of::<u16>();
         unsafe {
             let buffer = GlobalAlloc(GMEM_MOVEABLE, bytes);
@@ -383,6 +494,67 @@ impl App {
         }
         Ok(())
     }
+}
+
+#[cfg(feature = "embedded-chromium")]
+impl App {
+    /// Shows a page's context menu at the point it was opened and runs the chosen command.
+    pub(super) fn show_context_menu(&self, menu_id: u64, page: &crate::chromium_windows::Page) {
+        use crate::chromium::{self, MenuEntry};
+        let Some(menu) = chromium::context_menu(menu_id) else {
+            return;
+        };
+        let rows = menu
+            .entries
+            .into_iter()
+            .map(|entry| match entry {
+                MenuEntry::Divider => Row::Divider,
+                MenuEntry::Item {
+                    id,
+                    label,
+                    hint,
+                    enabled,
+                } => Row::Item {
+                    label,
+                    hint: hint.into(),
+                    icon: context_glyph(&id),
+                    action: id as u32,
+                    enabled,
+                    submenu: Vec::new(),
+                },
+            })
+            .collect();
+        let (x, y) = page.client_point(self.window, menu.x, menu.y);
+        let width = 280;
+        let choice = popup::show(
+            self.window,
+            paint::rect(x, y, x + self.theme.s(width), y),
+            rows,
+            width,
+        );
+        chromium::answer_context_menu(
+            menu_id,
+            match choice {
+                Some(Choice::Item(id)) => Some(id as i32),
+                _ => None,
+            },
+        );
+    }
+}
+
+#[cfg(feature = "embedded-chromium")]
+fn context_glyph(id: &i32) -> Option<Glyph> {
+    use cef::sys::cef_menu_id_t as Id;
+    Some(match *id {
+        26501 | 26504 => Glyph::Tab,
+        26503 | 26505 => Glyph::Download,
+        26502 | 26506 | 26510 => Glyph::Share,
+        26507 => Glyph::Find,
+        26508 | 26509 => Glyph::Tools,
+        id if id == Id::MENU_ID_RELOAD as i32 => Glyph::Reset,
+        id if id == Id::MENU_ID_PRINT as i32 => Glyph::Print,
+        _ => return None,
+    })
 }
 
 #[cfg(not(feature = "embedded-chromium"))]

@@ -240,6 +240,9 @@ pub(super) struct TabLayout {
     pub index: usize,
     pub area: RECT,
     pub close: RECT,
+    /// Speaker that mutes the tab; drawn only while it plays sound or is muted.
+    pub sound: RECT,
+    pub pinned: bool,
     top_hit_end: i32,
 }
 
@@ -252,6 +255,15 @@ pub(super) struct Layout {
     pub forward: RECT,
     pub reload: RECT,
     pub address: RECT,
+    /// Star at the right end of the address field.
+    pub star: RECT,
+    /// Zoom level left of the star; shown only when the page is not at 100%.
+    pub zoom: RECT,
+    /// Strip under the toolbar with bookmarks; empty while hidden.
+    pub bookmarks_bar: RECT,
+    pub bookmark_items: Vec<RECT>,
+    /// Button listing the bookmarks that do not fit; empty when all fit.
+    pub bookmarks_more: RECT,
     pub shield: RECT,
     pub extensions: RECT,
     pub profile: RECT,
@@ -300,12 +312,16 @@ impl Layout {
         window: HWND,
         dpi: i32,
         count: usize,
+        // Pinned tabs come first and are drawn narrow.
+        pinned: usize,
         active: usize,
         shortcut_count: usize,
         options: &Options,
         fullscreen: bool,
         customization_open: bool,
         find_open: bool,
+        // Width of each bookmark label in pixels, when the bookmarks bar is shown.
+        bookmarks: Option<&[i32]>,
     ) -> Self {
         let s = |value| value * dpi / 96;
         let mut client = RECT::default();
@@ -334,58 +350,80 @@ impl Layout {
         } else {
             (caption[0].left - s(62)).max(s(90))
         };
+        // In a horizontal strip pinned tabs keep a narrow slot each and stay visible.
+        let narrow = if vertical { 0 } else { pinned.min(count) };
+        let pin_width = s(42);
+        let pinned_span = narrow as i32 * pin_width;
         let slots = if vertical {
             ((h - s(111)) / s(32)).max(1)
         } else {
-            (w_tabs / s(94)).max(1)
+            ((w_tabs - pinned_span) / s(94)).max(1)
         };
-        let visible = (slots as usize).min(count);
-        let first = active.saturating_sub(visible.saturating_sub(1));
+        let visible = (slots as usize).min(count - narrow);
+        let first = narrow
+            + active
+                .saturating_sub(narrow)
+                .saturating_sub(visible.saturating_sub(1));
         let tab_width = if vertical {
             s(168)
         } else {
-            (w_tabs / visible.max(1) as i32).clamp(s(94), s(201))
+            ((w_tabs - pinned_span) / visible.max(1) as i32).clamp(s(94), s(201))
         };
         let tabs_y = s(if reversed { 35 } else { 4 });
-        let tabs: Vec<_> = (first..count)
-            .take(visible)
-            .enumerate()
-            .map(|(i, index)| {
-                let x = s(12) + if vertical { 0 } else { i as i32 * tab_width };
-                let y = if vertical {
-                    s(68) + i as i32 * s(32)
-                } else {
-                    tabs_y
-                };
-                let area = rect(x, y, x + tab_width - s(3), y + s(28));
-                let close = rect(area.right - s(24), y + s(1), area.right - s(2), y + s(27));
+        let top_hit_end = |y| {
+            if vertical {
+                0
+            } else if reversed {
+                s(3)
+            } else {
+                y
+            }
+        };
+        let mut tabs: Vec<_> = (0..narrow)
+            .map(|index| {
+                let x = s(12) + index as i32 * pin_width;
+                let area = rect(x, tabs_y, x + pin_width - s(3), tabs_y + s(28));
                 TabLayout {
                     index,
                     area,
-                    close,
-                    top_hit_end: if vertical {
-                        0
-                    } else if reversed {
-                        s(3)
-                    } else {
-                        y
-                    },
+                    close: RECT::default(),
+                    sound: RECT::default(),
+                    pinned: true,
+                    top_hit_end: top_hit_end(tabs_y),
                 }
             })
             .collect();
+        tabs.extend((first..count).take(visible).enumerate().map(|(i, index)| {
+            let x = s(12) + pinned_span + if vertical { 0 } else { i as i32 * tab_width };
+            let y = if vertical {
+                s(68) + i as i32 * s(32)
+            } else {
+                tabs_y
+            };
+            let area = rect(x, y, x + tab_width - s(3), y + s(28));
+            let close = rect(area.right - s(24), y + s(1), area.right - s(2), y + s(27));
+            TabLayout {
+                index,
+                area,
+                close,
+                sound: rect(close.left - s(22), y + s(1), close.left, y + s(27)),
+                pinned: index < pinned,
+                top_hit_end: top_hit_end(y),
+            }
+        }));
         let add_x = if vertical {
             s(13)
         } else {
-            s(14) + tabs.len() as i32 * tab_width
+            s(14) + pinned_span + (tabs.len() - narrow) as i32 * tab_width
         };
         let add_y = if vertical {
-            s(68) + tabs.len() as i32 * s(32)
+            s(68) + (tabs.len() - narrow) as i32 * s(32)
         } else {
             tabs_y
         };
         let radius = options.enabled(Switch::RoundedFrame);
         let margin = if radius { s(11) } else { 0 };
-        let body = if fullscreen {
+        let mut body = if fullscreen {
             client
         } else {
             rect(
@@ -395,6 +433,33 @@ impl Layout {
                 h - margin,
             )
         };
+        let (mut bookmarks_bar, mut bookmark_items, mut bookmarks_more) =
+            (RECT::default(), Vec::new(), RECT::default());
+        if let Some(labels) = bookmarks.filter(|_| !fullscreen) {
+            bookmarks_bar = rect(body.left, body.top - s(2), body.right, body.top + s(28));
+            body.top += s(30);
+            let end = bookmarks_bar.right - s(36);
+            let mut x = bookmarks_bar.left + s(4);
+            for &label in labels {
+                let width = (s(37) + label).clamp(s(56), s(180));
+                if x + width > end {
+                    bookmarks_more = rect(
+                        end + s(4),
+                        bookmarks_bar.top + s(2),
+                        end + s(32),
+                        bookmarks_bar.bottom - s(2),
+                    );
+                    break;
+                }
+                bookmark_items.push(rect(
+                    x,
+                    bookmarks_bar.top + s(2),
+                    x + width,
+                    bookmarks_bar.bottom - s(2),
+                ));
+                x += width + s(2);
+            }
+        }
         let mut home = body;
         let customization = if customization_open {
             let width = ((body.right - body.left) * 2 / 3).min(s(318));
@@ -485,6 +550,21 @@ impl Layout {
                 address_end,
                 toolbar_y + s(29),
             ),
+            star: rect(
+                address_end - s(34),
+                toolbar_y + s(1),
+                address_end - s(6),
+                toolbar_y + s(29),
+            ),
+            zoom: rect(
+                address_end - s(88),
+                toolbar_y + s(4),
+                address_end - s(36),
+                toolbar_y + s(26),
+            ),
+            bookmarks_bar,
+            bookmark_items,
+            bookmarks_more,
             shield: rect(
                 actions_right - s(134),
                 toolbar_y,
@@ -627,8 +707,25 @@ impl Theme {
         value * self.dpi / 96
     }
 
+    /// Width of alue in pixels when drawn in the tab font.
+    pub(super) fn text_width(&self, value: &str) -> i32 {
+        let value = wide(value);
+        let mut size = windows_sys::Win32::Foundation::SIZE::default();
+        unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            if dc.is_null() {
+                return value.len() as i32 * self.s(7);
+            }
+            let old = SelectObject(dc, self.tab);
+            GetTextExtentPoint32W(dc, value.as_ptr(), value.len() as i32 - 1, &mut size);
+            SelectObject(dc, old);
+            DeleteDC(dc);
+        }
+        size.cx
+    }
+
     pub(super) fn address_edit_rect(&self, field: RECT) -> RECT {
-        self.edit_rect(field, 30, 11, self.search_line_height)
+        self.edit_rect(field, 30, 38, self.search_line_height)
     }
 
     pub(super) fn settings_search_rect(&self, field: RECT) -> RECT {
@@ -780,10 +877,38 @@ impl Theme {
                 if active || hovered { TEXT } else { MUTED },
                 opacity,
             );
+            let x = if item.close.right == 0 {
+                center(item.area).0
+            } else {
+                x
+            };
+            let icon = (!current.is_blank() && !current.settings)
+                .then(|| crate::site_icons::for_url(&current.url))
+                .flatten();
             if current.is_blank() || current.settings {
                 self.brand_icon(dc, x, y);
-            } else {
+            } else if !icon.is_some_and(|icon| site_icon(dc, &icon, x, y, s(16))) {
                 glyph::draw(dc, Glyph::Globe, x, y, s(14), tint);
+            }
+            let sound = App::tab_sound(current);
+            if item.close.right == 0 {
+                // A narrow pinned tab shows only its icon, with a small speaker badge.
+                if let Some(muted) = sound {
+                    let glyph = if muted { Glyph::Muted } else { Glyph::Volume };
+                    glyph::draw(dc, glyph, x + s(9), y + s(7), s(10), tint);
+                }
+                continue;
+            }
+            let mut title_end = item.close.left - s(3);
+            if let Some(muted) = sound {
+                let (sx, sy) = center(item.sound);
+                let glyph = if muted { Glyph::Muted } else { Glyph::Volume };
+                glyph::draw(dc, glyph, sx, sy + rise, s(14), tint);
+                title_end = item.sound.left - s(2);
+            }
+            if item.pinned {
+                let (px, py) = (item.area.left + s(4), item.area.top + s(5));
+                glyph::draw(dc, Glyph::Pin, px + s(3), py + s(3), s(9), MUTED);
             }
             self.text(
                 dc,
@@ -791,7 +916,7 @@ impl Theme {
                 rect(
                     item.area.left + s(28),
                     item.area.top + rise,
-                    item.close.left - s(3),
+                    title_end,
                     item.area.bottom + rise,
                 ),
                 tint,
@@ -806,6 +931,9 @@ impl Theme {
         self.plus(dc, center(layout.add), MUTED);
         self.window_controls(dc, app, layout);
         self.toolbar(dc, app, layout, tab);
+        if layout.bookmarks_bar.bottom > layout.bookmarks_bar.top {
+            self.bookmarks_bar(dc, app, layout);
+        }
         if layout.find.bottom > layout.find.top {
             self.find_bar(dc, app, layout);
         }
@@ -964,6 +1092,21 @@ impl Theme {
             glyph::draw(dc, address_icon, x, y, s(14), MUTED);
         }
 
+        if !app.private && crate::address::web_url(&tab.url).is_some() && !tab.settings {
+            let (x, y) = center(layout.star);
+            let (color, size) = if app.is_bookmarked(&tab.url) {
+                (rgb(255, 202, 25), s(16))
+            } else {
+                (MUTED, s(15))
+            };
+            glyph::draw(dc, Glyph::Star, x, y, size, color);
+        }
+        if let Some(percent) = app.zoom_percent() {
+            let chip = layout.zoom;
+            let tint = rgb(51, 54, 54);
+            rounded(dc, chip, s(11), tint, tint);
+            self.text(dc, &format!("{percent}%"), chip, TEXT, self.tab, DT_CENTER);
+        }
         self.protection(dc, layout.shield, tab);
         for (area, icon) in [
             (layout.extensions, Glyph::Extensions),
@@ -972,6 +1115,57 @@ impl Theme {
         ] {
             let (x, y) = center(area);
             glyph::draw(dc, icon, x, y, s(16), MUTED);
+        }
+    }
+
+    fn bookmarks_bar(&self, dc: HDC, app: &App, layout: &Layout) {
+        let s = |value| self.s(value);
+        if app.bookmarks.is_empty() {
+            let bar = layout.bookmarks_bar;
+            self.text(
+                dc,
+                "Press Ctrl+D or click the star to add bookmarks here",
+                rect(bar.left + s(14), bar.top, bar.right, bar.bottom),
+                DIM,
+                self.tab,
+                DT_LEFT,
+            );
+            return;
+        }
+        for (index, (area, (label, item))) in layout
+            .bookmark_items
+            .iter()
+            .zip(app.bar_items())
+            .enumerate()
+        {
+            if app.hovered_bookmark == Some(index) {
+                let tint = rgb(51, 54, 54);
+                rounded(dc, *area, s(12), tint, tint);
+            }
+            let (x, y) = (area.left + s(14), center(*area).1);
+            match item {
+                super::extras::BarItem::Bookmark(bookmark) => {
+                    let icon = crate::site_icons::for_url(&app.bookmarks[bookmark].url);
+                    if !icon.is_some_and(|icon| site_icon(dc, &icon, x, y, s(14))) {
+                        glyph::draw(dc, Glyph::Globe, x, y, s(13), MUTED);
+                    }
+                }
+                super::extras::BarItem::Folder(_) => {
+                    glyph::draw(dc, Glyph::Folder, x, y, s(14), MUTED);
+                }
+            }
+            self.text(
+                dc,
+                &label,
+                rect(area.left + s(27), area.top, area.right - s(8), area.bottom),
+                TEXT,
+                self.tab,
+                DT_LEFT,
+            );
+        }
+        if layout.bookmarks_more.right > layout.bookmarks_more.left {
+            let (x, y) = center(layout.bookmarks_more);
+            glyph::draw(dc, Glyph::ChevronDown, x, y, s(14), MUTED);
         }
     }
 

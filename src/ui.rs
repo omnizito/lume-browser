@@ -5,12 +5,16 @@ mod customize_panel;
 mod downloads_panel;
 #[cfg(feature = "embedded-chromium")]
 mod drag;
+mod extras;
 mod glyph;
 #[cfg(feature = "embedded-chromium")]
 mod memory_panel;
 mod menus;
 mod paint;
+#[cfg(feature = "embedded-chromium")]
+mod permissions;
 mod popup;
+mod prompt;
 mod settings;
 mod spaces;
 mod suggestions;
@@ -80,6 +84,9 @@ const CHROMIUM_TIMER: usize = 5;
 const MEMORY_TIMER: usize = 6;
 #[cfg(feature = "embedded-chromium")]
 const DOWNLOADS_TIMER: usize = 7;
+#[cfg(feature = "embedded-chromium")]
+const SUSPEND_TIMER: usize = 8;
+const CLOSED_TAB_LIMIT: usize = 25;
 const TAB_OPEN_DURATION: Duration = Duration::from_millis(150);
 const SETTINGS_URL: &str = "lume://settings";
 const ADDRESS_EDIT: usize = 1;
@@ -118,6 +125,11 @@ pub enum KeyCommand {
     Find,
     FindNext,
     FindPrevious,
+    ReopenTab,
+    DevTools,
+    Bookmark,
+    Bookmarks,
+    TabSearch,
 }
 
 pub enum Event {
@@ -176,7 +188,12 @@ pub fn shortcut(key: u32) -> Option<KeyCommand> {
 fn key_command(key: u16, control: bool, alt: bool, shift: bool) -> Option<KeyCommand> {
     match (control, alt, key) {
         (true, false, 0x4C) => Some(KeyCommand::Address),
+        (true, false, 0x54) if shift => Some(KeyCommand::ReopenTab),
+        (true, false, 0x44) => Some(KeyCommand::Bookmark),
+        (true, false, 0x4F) if shift => Some(KeyCommand::Bookmarks),
+        (true, false, 0x41) if shift => Some(KeyCommand::TabSearch),
         (true, false, 0x54) => Some(KeyCommand::New),
+        (false, false, VK_F12) => Some(KeyCommand::DevTools),
         (true, false, 0x4E) if shift => Some(KeyCommand::PrivateWindow),
         (true, false, 0x4E) => Some(KeyCommand::NewWindow),
         (true, false, 0x4A) => Some(KeyCommand::Downloads),
@@ -214,6 +231,9 @@ struct Tab {
     protection: bool,
     settings: bool,
     address_draft: String,
+    pinned: bool,
+    /// When the tab was last selected, for automatic suspension.
+    last_active: Instant,
 }
 
 impl Tab {
@@ -228,6 +248,8 @@ impl Tab {
             protection: true,
             settings: false,
             address_draft: String::new(),
+            pinned: false,
+            last_active: Instant::now(),
         }
     }
 
@@ -244,6 +266,7 @@ struct App {
     caption_hover: Option<usize>,
     hovered_tab: Option<u64>,
     hovered_toolbar_button: Option<usize>,
+    hovered_bookmark: Option<usize>,
     opening_tab: Option<(u64, Instant)>,
     caption_opacity: [u8; 3],
     settings_focus_opacity: u8,
@@ -277,10 +300,16 @@ struct App {
     settings_nav_scroll: i32,
     settings_query: String,
     history: Vec<HistoryEntry>,
+    /// Addresses of recently closed tabs, newest last.
+    closed_tabs: Vec<String>,
     import_store: Store,
     recent_store: Store,
     /// Lume's saved visits, newest first, as the history page lists them.
     saved_history: Vec<import_data::Entry>,
+    /// Lume's own bookmarks, oldest first.
+    bookmarks: Vec<import_data::Entry>,
+    /// Measured label widths for the bookmarks bar, with the DPI they were measured at.
+    bookmark_widths: RefCell<(i32, Vec<i32>)>,
     suggestion_sources: Option<crate::address_suggestions::Sources>,
     inline_address: crate::address_suggestions::InlineEdit,
     suggestions: suggestions::Panel,
@@ -302,6 +331,16 @@ struct App {
     edit_positions: Cell<[[i32; 4]; 5]>,
     theme: paint::Theme,
     active_address: String,
+    /// Lume's data folder.
+    directory: PathBuf,
+    #[cfg(feature = "embedded-chromium")]
+    update_fetch: Option<crate::chromium::Fetch>,
+    #[cfg(feature = "embedded-chromium")]
+    update_forced: bool,
+    /// A newer Lume release, when a check found one.
+    update_version: Option<String>,
+    /// Zoom shown in the address bar, so a change can make room for it.
+    zoom_shown: Cell<Option<u32>>,
 }
 
 impl App {
@@ -325,6 +364,15 @@ impl App {
         let find_edit = create_edit(window, FIND_EDIT, theme.tab, "Find in page")?;
         let preferences = Preferences::load(&directory);
         let private = std::env::args().skip(1).any(|arg| arg == "--private");
+        if !private {
+            // Private windows remember no site permissions: every request asks again.
+            crate::site_permissions::configure(&directory);
+            crate::site_settings::configure(&directory);
+            crate::passwords::configure(&directory);
+        }
+        // Extensions need Chromium's Chrome style, chosen before the first tab exists.
+        #[cfg(feature = "embedded-chromium")]
+        crate::chromium::set_extensions(preferences.options.enabled(Switch::Extensions));
         let recent_store = Store::recent(&directory);
         let popular_shortcuts = if !private && preferences.options.new_tab.most_visited {
             Shortcuts::most_visited(&recent_store)
@@ -354,6 +402,7 @@ impl App {
             caption_hover: None,
             hovered_tab: None,
             hovered_toolbar_button: None,
+            hovered_bookmark: None,
             opening_tab: None,
             caption_opacity: [0; 3],
             settings_focus_opacity: 0,
@@ -385,6 +434,7 @@ impl App {
             settings_nav_scroll: 0,
             settings_query: String::new(),
             history: Vec::new(),
+            closed_tabs: Vec::new(),
             page_corners: corners::Corners::new(window),
             edit_positions: Cell::new([[0; 4]; 5]),
             import_store: Store::new(&directory),
@@ -396,6 +446,15 @@ impl App {
                     .map(|saved| saved.history)
                     .unwrap_or_default()
             },
+            bookmarks: if private {
+                Vec::new()
+            } else {
+                recent_store
+                    .load()
+                    .map(|saved| saved.bookmarks)
+                    .unwrap_or_default()
+            },
+            bookmark_widths: RefCell::default(),
             recent_store,
             suggestion_sources: None,
             inline_address: crate::address_suggestions::InlineEdit::default(),
@@ -416,6 +475,17 @@ impl App {
             engine: None,
             theme,
             active_address: String::new(),
+            #[cfg(feature = "embedded-chromium")]
+            update_fetch: None,
+            #[cfg(feature = "embedded-chromium")]
+            update_forced: false,
+            update_version: if private {
+                None
+            } else {
+                crate::updates::known(&directory)
+            },
+            zoom_shown: Cell::new(None),
+            directory,
         })
     }
 
@@ -424,6 +494,7 @@ impl App {
             self.window,
             self.theme.dpi,
             self.tabs.len(),
+            self.pinned_count(),
             self.active,
             if self.shortcuts.visible && !self.private {
                 let count = self.home_shortcuts().len();
@@ -438,7 +509,69 @@ impl App {
             self.fullscreen && self.tabs[self.active].page.is_some(),
             self.customization_open && self.tabs[self.active].is_blank() && !self.private,
             self.find_visible(),
+            (self.preferences.options.enabled(Switch::BookmarksBar) && !self.private)
+                .then(|| self.bookmark_widths())
+                .as_deref(),
         )
+    }
+
+    fn bookmark_widths(&self) -> Vec<i32> {
+        let mut cache = self.bookmark_widths.borrow_mut();
+        let items = self.bar_items();
+        if cache.0 != self.theme.dpi || cache.1.len() != items.len() {
+            *cache = (
+                self.theme.dpi,
+                items
+                    .iter()
+                    .map(|(label, _)| self.theme.text_width(label))
+                    .collect(),
+            );
+        }
+        cache.1.clone()
+    }
+
+    fn is_bookmarked(&self, url: &str) -> bool {
+        web_url(url).is_some_and(|url| self.bookmarks.iter().any(|entry| entry.url == url.as_str()))
+    }
+
+    /// Bookmarks the current page, or removes its bookmark.
+    fn toggle_bookmark(&mut self) -> Result<()> {
+        let tab = &self.tabs[self.active];
+        if self.private || tab.settings || web_url(&tab.url).is_none() {
+            return Ok(());
+        }
+        let url = tab.url.clone();
+        let (saved, bookmarked) = self.recent_store.toggle_bookmark(&url, &tab.title)?;
+        if !bookmarked && let Some(url) = web_url(&url) {
+            crate::sync::record_removal(&self.directory, url.as_str());
+        }
+        self.bookmarks_changed(saved.bookmarks);
+        Ok(())
+    }
+
+    fn set_bookmarks(&mut self, bookmarks: Vec<import_data::Entry>) {
+        self.bookmarks = bookmarks;
+        self.bookmark_widths.take();
+        self.hovered_bookmark = None;
+        self.suggestion_sources = None;
+        self.resize();
+        self.repaint();
+    }
+
+    fn open_bookmark(&mut self, index: usize) -> Result<()> {
+        if let Some(entry) = self.bookmarks.get(index) {
+            let url = entry.url.clone();
+            self.load(&url)?;
+        }
+        Ok(())
+    }
+
+    fn set_bookmark_hover(&mut self, bookmark: Option<usize>) {
+        if self.hovered_bookmark != bookmark {
+            self.hovered_bookmark = bookmark;
+            let bar = self.layout().bookmarks_bar;
+            unsafe { InvalidateRect(self.window, &bar, 0) };
+        }
     }
 
     fn find_visible(&self) -> bool {
@@ -462,6 +595,12 @@ impl App {
 
     fn resize(&self) {
         let layout = self.layout();
+        let zoom = self.zoom_percent();
+        self.zoom_shown.set(zoom);
+        let mut address_field = layout.address;
+        if zoom.is_some() {
+            address_field.right -= self.theme.s(54);
+        }
         self.suggestions.place(layout.address);
         let settings = self.tabs[self.active].settings;
         let search_area = if settings {
@@ -471,7 +610,7 @@ impl App {
         };
         unsafe {
             let positions = [
-                self.theme.address_edit_rect(layout.address),
+                self.theme.address_edit_rect(address_field),
                 layout.dialog_name,
                 layout.dialog_url,
                 search_area,
@@ -614,6 +753,24 @@ impl App {
     fn update_chrome_hover(&mut self, packed: LPARAM) {
         let x = packed as i16 as i32;
         let y = (packed >> 16) as i16 as i32;
+        let bookmark = if self.preferences.options.enabled(Switch::BookmarksBar) {
+            self.layout()
+                .bookmark_items
+                .iter()
+                .position(|area| paint::inside(*area, x, y))
+        } else {
+            None
+        };
+        if bookmark.is_some() && self.hovered_bookmark.is_none() {
+            let mut tracking = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.window,
+                dwHoverTime: 0,
+            };
+            unsafe { TrackMouseEvent(&mut tracking) };
+        }
+        self.set_bookmark_hover(bookmark);
         if y >= self.theme.s(66)
             && (self.preferences.options.layout != BrowserLayout::Vertical
                 || x >= self.theme.s(184))
@@ -868,7 +1025,9 @@ impl App {
             self.end_find();
             self.leave_active();
             let previous = self.active;
+            self.tabs[previous].last_active = Instant::now();
             self.active = index;
+            self.tabs[index].last_active = Instant::now();
             if let Err(error) = self.load_saved_tab() {
                 show_error(&format!("{error:#}"));
             }
@@ -966,6 +1125,7 @@ impl App {
             unsafe { PostMessageW(self.window, WM_CLOSE, 0, 0) };
             return;
         }
+        self.remember_closed_tab(index);
         if index == self.active {
             self.end_find();
             self.editing_shortcut = false;
@@ -983,6 +1143,29 @@ impl App {
             }
             self.repaint();
         }
+    }
+
+    /// Keeps the address of a web page being closed so Ctrl+Shift+T can bring it back.
+    fn remember_closed_tab(&mut self, index: usize) {
+        let tab = &self.tabs[index];
+        let address = tab
+            .page
+            .as_ref()
+            .map_or_else(|| tab.url.clone(), |page| page.source());
+        if let Some(url) = web_url(&address) {
+            self.closed_tabs.push(url.into());
+            if self.closed_tabs.len() > CLOSED_TAB_LIMIT {
+                self.closed_tabs.remove(0);
+            }
+        }
+    }
+
+    fn reopen_closed_tab(&mut self) -> Result<()> {
+        let Some(url) = self.closed_tabs.pop() else {
+            return Ok(());
+        };
+        self.add_tab();
+        self.load(&url)
     }
 
     fn load(&mut self, url: &str) -> Result<()> {
@@ -1050,6 +1233,7 @@ impl App {
             }
         }
         self.poll_find();
+        self.poll_update();
         let active = self.tabs[self.active].id;
         let events: Vec<_> = self
             .tabs
@@ -1074,6 +1258,26 @@ impl App {
                         unsafe { InvalidateRect(self.window, &self.layout().address, 0) };
                     }
                     Event::Open(url) => self.event(self::Event::Open(url))?,
+                    Event::Permission(request) => self.ask_permission(request),
+                    Event::ContextMenu(menu) => {
+                        let page = self.tabs.iter().find(|tab| tab.id == id).and_then(|tab| {
+                            if split {
+                                tab.split.as_ref()
+                            } else {
+                                tab.page.as_ref()
+                            }
+                        });
+                        match page {
+                            Some(page) => self.show_context_menu(menu, page),
+                            None => crate::chromium::answer_context_menu(menu, None),
+                        }
+                    }
+                    Event::Copy(text) => self.copy_text(&text)?,
+                    Event::Search(text) => {
+                        let url = self.search.engine.url(&text);
+                        self.add_tab();
+                        self.load(url.as_str())?;
+                    }
                     Event::Shortcut { key, modifiers } if id == active => {
                         if let Some(command) = key_command(
                             key as u16,
@@ -1100,6 +1304,13 @@ impl App {
                         }
                     }
                     Event::Shortcut { .. } => {}
+                    Event::InsecureFallback(url) => self.insecure_fallback(id, split, url)?,
+                    Event::Notice(text) => self.notice(&text),
+                    Event::Password {
+                        origin,
+                        username,
+                        password,
+                    } => self.offer_password(origin, username, password)?,
                 }
             }
         }
@@ -1160,6 +1371,9 @@ impl App {
         }
         self.update_address(false);
         self.update_window_title();
+        if self.tabs[self.active].id == id && self.zoom_percent() != self.zoom_shown.get() {
+            self.resize();
+        }
         if self.tabs[self.active].id == id
             && self.reveal_active_page()
             && unsafe { GetFocus() } == self.window
@@ -1232,6 +1446,18 @@ impl App {
                 self.open_settings_tab();
             }
             KeyCommand::ClearData => self.clear_browsing_data()?,
+            KeyCommand::ReopenTab => self.reopen_closed_tab()?,
+            KeyCommand::Bookmark => self.toggle_bookmark()?,
+            KeyCommand::TabSearch => self.start_tab_search(),
+            KeyCommand::Bookmarks => {
+                self.settings_section = SettingsSection::Bookmarks;
+                self.open_settings_tab();
+            }
+            KeyCommand::DevTools => {
+                if let Some(page) = &tab.page {
+                    page.toggle_dev_tools();
+                }
+            }
             KeyCommand::FocusContent => {
                 if self.inline_suffix_selected() {
                     let (_, end) = edit_selection(self.address);
@@ -1262,6 +1488,11 @@ impl App {
                 }
                 if let Some((kind, url)) = self.suggestions.target(None) {
                     self.open_address_suggestion(kind, &url)?;
+                } else if self.in_tab_search() {
+                    // Enter in tab search takes the best match, never a web search.
+                    if let Some((kind, url)) = self.suggestions.target(Some(0)) {
+                        self.open_address_suggestion(kind, &url)?;
+                    }
                 } else if let Some(url) = self.inline_address.target(&input) {
                     self.load(&url)?;
                 } else {
@@ -1471,9 +1702,17 @@ impl App {
                 .filter(|(index, _)| *index != self.active)
                 .map(|(_, tab)| (tab.title.clone(), tab.url.clone())),
         );
+        let tab_search = self.tab_search_rows(&input);
+        let searching_tabs = tab_search.is_some();
+        if let Some(rows) = tab_search {
+            items = rows;
+        }
         let end = input.encode_utf16().count();
-        self.inline_address
-            .update(&input, &items, edit_selection(self.address) == (end, end));
+        self.inline_address.update(
+            &input,
+            if searching_tabs { &[] } else { &items },
+            edit_selection(self.address) == (end, end),
+        );
         if !has_matches(&items) {
             self.close_suggestion_panel();
             return;
@@ -1511,6 +1750,10 @@ impl App {
         {
             self.switch(index);
             return Ok(());
+        }
+        if self.in_tab_search() {
+            self.dismiss_suggestions();
+            self.add_tab();
         }
         self.load(url)
     }
@@ -1637,6 +1880,15 @@ impl App {
                 let mut next = self.preferences.options.clone();
                 next.toggle(option);
                 self.preferences.save(next)?;
+                if matches!(
+                    option,
+                    Switch::HttpsOnly | Switch::ClearOnExit | Switch::Passwords
+                ) {
+                    self.apply_engine_options();
+                }
+                if matches!(option, Switch::Extensions) {
+                    self.notice("Restart Lume to turn Chrome extensions on or off.");
+                }
                 self.resize();
             }
             Action::SearchEngine => self.show_search_menu(anchor)?,
@@ -1692,6 +1944,25 @@ impl App {
                 if self.confirm("Reset appearance settings and the default search engine?") {
                     self.preferences.save(Options::default())?;
                     self.select_engine(SearchEngine::default())?;
+                    self.resize();
+                }
+            }
+            Action::OpenBookmark(index) => self.open_bookmark(index)?,
+            Action::BookmarkMenu(index) => self.bookmark_menu(index, anchor, false)?,
+            Action::CopyPassword(index) => self.copy_password(index)?,
+            Action::RemovePassword(index) => self.remove_password(index)?,
+            Action::AllowPasswordOffers(index) => self.allow_password_offers(index)?,
+            Action::SyncFolder => self.choose_sync_folder()?,
+            Action::SyncNow => {
+                self.sync_now()?;
+                self.repaint();
+            }
+            Action::SyncStop => self.stop_sync()?,
+            Action::CheckUpdates => self.update_clicked(),
+            Action::OpenExtensions => self.open_extensions_page()?,
+            Action::ResetPermissions(index) => {
+                if let Some((origin, _)) = crate::site_permissions::sites().get(index) {
+                    crate::site_permissions::reset(origin)?;
                     self.resize();
                 }
             }
@@ -1751,10 +2022,16 @@ impl App {
     }
 
     fn choose_import_profile(&self) -> Result<Option<PathBuf>> {
-        let title = wide(crate::import_data::PICK_PROFILE);
+        choose_folder(self.window, crate::import_data::PICK_PROFILE)
+    }
+}
+
+fn choose_folder(window: HWND, title: &str) -> Result<Option<PathBuf>> {
+    {
+        let title = wide(title);
         let mut display_name = [0; MAX_PATH as usize];
         let browse = BROWSEINFOW {
-            hwndOwner: self.window,
+            hwndOwner: window,
             pszDisplayName: display_name.as_mut_ptr(),
             lpszTitle: title.as_ptr(),
             ulFlags: BIF_RETURNONLYFSDIRS | BIF_EDITBOX,
@@ -1767,7 +2044,7 @@ impl App {
         let mut path = [0; MAX_PATH as usize];
         let valid = unsafe { SHGetPathFromIDListW(selection, path.as_mut_ptr()) };
         unsafe { CoTaskMemFree(selection.cast()) };
-        ensure!(valid != 0, "Select a local browser profile folder");
+        ensure!(valid != 0, "Select a local folder");
         let end = path
             .iter()
             .position(|&value| value == 0)
@@ -1776,7 +2053,9 @@ impl App {
             &path[..end],
         ))))
     }
+}
 
+impl App {
     fn choose_bookmarks_file(&self) -> Result<Option<PathBuf>> {
         self.choose_file(
             "Select a bookmarks file",
@@ -2291,11 +2570,31 @@ impl App {
         } else if let Some(tab) = layout.tab_at(x, y) {
             if tab.index == self.active && paint::inside(tab.close, x, y) {
                 self.close_tab(tab.index);
+            } else if paint::inside(tab.sound, x, y)
+                && Self::tab_sound(&self.tabs[tab.index]).is_some()
+            {
+                self.toggle_mute(tab.index);
             } else {
                 self.switch(tab.index);
             }
+        } else if paint::inside(layout.star, x, y)
+            && !self.private
+            && !self.tabs[self.active].settings
+            && web_url(&self.tabs[self.active].url).is_some()
+        {
+            self.star_clicked(layout.star)?;
+        } else if paint::inside(layout.zoom, x, y) && self.zoom_percent().is_some() {
+            self.reset_zoom()?;
         } else if paint::inside(layout.address, x, y) {
             self.focus_address();
+        } else if let Some(index) = layout
+            .bookmark_items
+            .iter()
+            .position(|area| paint::inside(*area, x, y))
+        {
+            self.open_bar_item(index, layout.bookmark_items[index])?;
+        } else if paint::inside(layout.bookmarks_more, x, y) {
+            self.show_more_bookmarks(layout.bookmarks_more, layout.bookmark_items.len())?;
         } else if self.tabs[self.active].settings {
             let view = settings::View::new(self, layout.body);
             if view.search_contains(x, y) {
@@ -2439,6 +2738,13 @@ pub fn run() -> Result<()> {
         let window = create_browser_window()?;
         if let Some(url) = std::env::args().nth(1).and_then(|arg| web_url(&arg)) {
             post(window, Event::Navigate(url.into()));
+        } else {
+            let state = GetWindowLongPtrW(window, GWLP_USERDATA) as *const RefCell<App>;
+            if let Some(state) = state.as_ref()
+                && let Err(error) = state.borrow_mut().restore_session()
+            {
+                show_error(&format!("{error:#}"));
+            }
         }
 
         let mut message = MSG::default();
@@ -2522,10 +2828,19 @@ fn create_browser_window() -> Result<HWND> {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
+        {
+            let mut app = (*state).borrow_mut();
+            app.apply_engine_options();
+            app.sync_quietly();
+            #[cfg(feature = "embedded-chromium")]
+            app.check_for_updates(false);
+        }
         (*state).borrow().resize();
         (*state).borrow().update_window_title();
         #[cfg(feature = "embedded-chromium")]
         SetTimer(window, CHROMIUM_TIMER, 12, None);
+        #[cfg(feature = "embedded-chromium")]
+        SetTimer(window, SUSPEND_TIMER, 60_000, None);
         ShowWindow(window, SW_SHOW);
         (*state).borrow().focus_content();
         Ok(window)
@@ -2622,6 +2937,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                         Ok(())
                     }
                     #[cfg(feature = "embedded-chromium")]
+                    WM_TIMER if wp == SUSPEND_TIMER => {
+                        app.auto_suspend();
+                        Ok(())
+                    }
+                    #[cfg(feature = "embedded-chromium")]
                     WM_TIMER if wp == DOWNLOADS_TIMER => {
                         KillTimer(hwnd, DOWNLOADS_TIMER);
                         app.show_downloads_panel()
@@ -2635,6 +2955,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                         Ok(())
                     }
                     WM_MOUSELEAVE => {
+                        app.set_bookmark_hover(None);
                         app.set_caption_hover(None);
                         app.set_tab_hover(None);
                         app.set_toolbar_hover(None);
@@ -2709,7 +3030,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                         let x = lp as i16 as i32;
                         let y = (lp >> 16) as i16 as i32;
                         match app.tab_context_menu(x, y) {
-                            Ok(false) => app.remove_shortcut(x, y),
+                            Ok(false) => match app.bookmark_context_menu(x, y) {
+                                Ok(false) => app.remove_shortcut(x, y),
+                                other => other.map(|_| ()),
+                            },
                             Ok(true) => Ok(()),
                             Err(error) => Err(error),
                         }
@@ -2723,6 +3047,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                             show_error(&format!("{error:#}"));
                             return 0;
                         }
+                        let last = WINDOWS.with_borrow(|windows| {
+                            !windows.keys().any(|handle| {
+                                *handle != hwnd as usize && IsWindow(*handle as HWND) != 0
+                            })
+                        });
+                        app.save_session(last);
+                        app.sync_quietly();
                         paint::set_wallpaper_color(hwnd, None);
                         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                         app.tabs.clear();
@@ -2828,7 +3159,9 @@ unsafe extern "system" fn address_proc(
                     _ => KeyCommand::SaveShortcut,
                 }),
                 VK_ESCAPE => Some(KeyCommand::Escape),
-                0x41 if GetKeyState(i32::from(VK_CONTROL)) < 0 => {
+                0x41 if GetKeyState(i32::from(VK_CONTROL)) < 0
+                    && GetKeyState(i32::from(VK_SHIFT)) >= 0 =>
+                {
                     SendMessageW(hwnd, EM_SETSEL, 0, -1);
                     return 0;
                 }

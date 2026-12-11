@@ -30,6 +30,11 @@ use crate::{
     shortcuts::{Shortcut, Shortcuts},
 };
 
+#[path = "linux_bookmarks.rs"]
+mod bookmarks_view;
+#[cfg(feature = "embedded-chromium")]
+#[path = "linux_context_menu.rs"]
+mod context_menu_view;
 #[path = "linux_customize.rs"]
 mod customize_view;
 #[cfg(feature = "embedded-chromium")]
@@ -46,6 +51,9 @@ mod history_view;
 #[cfg(feature = "embedded-chromium")]
 #[path = "linux_memory.rs"]
 mod memory_panel;
+#[cfg(feature = "embedded-chromium")]
+#[path = "linux_permissions.rs"]
+mod permissions_view;
 #[path = "linux_spaces.rs"]
 mod spaces_view;
 
@@ -107,6 +115,10 @@ pub fn run() -> Result<()> {
         .as_ref()
         .map(|directory| directory.path().to_owned())
         .unwrap_or_else(|| data_path("XDG_DATA_HOME"));
+    if !private {
+        // Private windows remember no site permissions: every request asks again.
+        crate::site_permissions::configure(&data);
+    }
     #[cfg(not(feature = "embedded-chromium"))]
     let cache = data_path("XDG_CACHE_HOME");
     #[cfg(not(feature = "embedded-chromium"))]
@@ -206,6 +218,12 @@ struct Browser {
     window: gtk::ApplicationWindow,
     root: gtk::Box,
     toolbar: gtk::Box,
+    /// Strip under the toolbar with the bookmarks; hidden unless the preference is on.
+    bookmarks_bar: gtk::Box,
+    bookmark_items: gtk::Box,
+    bookmarks_more: gtk::MenuButton,
+    /// Lume's own bookmarks, oldest first.
+    bookmarks: RefCell<Vec<import_data::Entry>>,
     header_actions: gtk::Box,
     notebook: gtk::Notebook,
     address: gtk::Entry,
@@ -234,6 +252,8 @@ struct Browser {
     address_edit_generation: Cell<u64>,
     inline_address: RefCell<InlineEdit>,
     history: RefCell<Vec<import_data::Entry>>,
+    /// Addresses of recently closed tabs, newest last.
+    closed_tabs: RefCell<Vec<String>>,
     #[cfg(feature = "embedded-chromium")]
     data: PathBuf,
     private: bool,
@@ -381,7 +401,25 @@ impl Browser {
         let header_actions = gtk::Box::new(gtk::Orientation::Horizontal, 3);
         header_actions.pack_start(&plus, false, false, 0);
         notebook.set_action_widget(&header_actions, gtk::PackType::End);
+        let bookmarks_bar = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        bookmarks_bar.style_context().add_class("bookmarks-bar");
+        bookmarks_bar.set_no_show_all(true);
+        let bookmark_items = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        let bookmark_scroll =
+            gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+        // External: buttons that do not fit are clipped instead of widening the window.
+        bookmark_scroll.set_policy(gtk::PolicyType::External, gtk::PolicyType::Never);
+        bookmark_scroll.add(&bookmark_items);
+        let bookmarks_more = gtk::MenuButton::builder()
+            .image(&icon_image(Glyph::ChevronDown, "pan-down-symbolic"))
+            .always_show_image(true)
+            .relief(gtk::ReliefStyle::None)
+            .tooltip_text("All bookmarks")
+            .build();
+        bookmarks_bar.pack_start(&bookmark_scroll, true, true, 0);
+        bookmarks_bar.pack_end(&bookmarks_more, false, false, 0);
         root.pack_start(&toolbar, false, false, 0);
+        root.pack_start(&bookmarks_bar, false, false, 0);
         root.pack_start(&notebook, true, true, 0);
         #[cfg(feature = "embedded-chromium")]
         let find = find_bar::FindBar::new();
@@ -392,6 +430,10 @@ impl Browser {
             window,
             root,
             toolbar,
+            bookmarks_bar,
+            bookmark_items,
+            bookmarks_more,
+            bookmarks: RefCell::default(),
             header_actions,
             notebook,
             address,
@@ -428,6 +470,7 @@ impl Browser {
             address_edit_generation: Cell::new(0),
             inline_address: RefCell::default(),
             history: RefCell::default(),
+            closed_tabs: RefCell::default(),
             #[cfg(feature = "embedded-chromium")]
             data: data.to_owned(),
             private,
@@ -445,6 +488,8 @@ impl Browser {
             ("History", 3),
             ("Downloads", 4),
             ("Bookmark this page", 5),
+            ("Bookmarks…", 18),
+            ("Show bookmarks bar", 19),
             ("Clear browsing data…", 6),
             ("Settings", 7),
             ("About Lume", 11),
@@ -456,9 +501,41 @@ impl Browser {
             ("Full screen", 10),
             #[cfg(feature = "embedded-chromium")]
             ("Memory panel", 15),
+            ("Reopen closed tab", 16),
+            #[cfg(feature = "embedded-chromium")]
+            ("Developer tools", 17),
         ] {
             let button = gtk::Button::with_label(text);
-            button.set_sensitive(!private || action != 5);
+            button.set_sensitive(!private || !matches!(action, 5 | 18 | 19));
+            if matches!(action, 5 | 19) && !private {
+                let browser = Rc::downgrade(&browser);
+                let button_ref = button.downgrade();
+                popover.connect_show(move |_| {
+                    if let (Some(browser), Some(button)) = (browser.upgrade(), button_ref.upgrade())
+                    {
+                        if action == 5 {
+                            let bookmarked = browser.current_page_bookmarked();
+                            button.set_sensitive(bookmarked.is_some());
+                            button.set_label(if bookmarked == Some(true) {
+                                "Remove bookmark"
+                            } else {
+                                "Bookmark this page"
+                            });
+                        } else {
+                            let shown = browser
+                                .preferences
+                                .borrow()
+                                .options
+                                .enabled(Switch::BookmarksBar);
+                            button.set_label(if shown {
+                                "Hide bookmarks bar"
+                            } else {
+                                "Show bookmarks bar"
+                            });
+                        }
+                    }
+                });
+            }
             if private && action == 12 {
                 button.set_sensitive(false);
             }
@@ -497,7 +574,13 @@ impl Browser {
                     2 => this.launch_window(true),
                     3 => this.report(this.show_history()),
                     4 => this.show_downloads(),
-                    5 => this.report(this.bookmark_page()),
+                    5 => this.report(this.toggle_bookmark()),
+                    18 => this.report(this.show_bookmarks()),
+                    19 => {
+                        let mut next = this.preferences.borrow().options.clone();
+                        next.toggle(Switch::BookmarksBar);
+                        this.report(this.save_options(next));
+                    }
                     6 => this.clear_data(),
                     7 => this.open_settings(),
                     9 => this.print_page(),
@@ -517,6 +600,9 @@ impl Browser {
                     14 => this.close_split(),
                     #[cfg(feature = "embedded-chromium")]
                     15 => this.show_memory_panel(),
+                    16 => this.reopen_closed_tab(),
+                    #[cfg(feature = "embedded-chromium")]
+                    17 => this.toggle_dev_tools(),
                     _ => this.close_current(),
                 }
             });
@@ -525,6 +611,7 @@ impl Browser {
         actions.show_all();
         menu.set_popover(Some(&popover));
         browser.connect_controls(&plus);
+        browser.connect_bookmarks();
         #[cfg(feature = "embedded-chromium")]
         browser.connect_tab_drop();
         let this = Rc::downgrade(&browser);
@@ -755,6 +842,9 @@ impl Browser {
                 #[cfg(feature = "embedded-chromium")]
                 (false, key::F3) => this.find_step(!shift),
                 (true, key::l) => this.focus_address(),
+                (true, key::T) => this.reopen_closed_tab(),
+                #[cfg(feature = "embedded-chromium")]
+                (false, key::F12) => this.toggle_dev_tools(),
                 (true, key::t) => {
                     this.add_tab(false);
                     this.focus_address();
@@ -764,7 +854,8 @@ impl Browser {
                 (true, key::n) => this.launch_window(false),
                 (true, key::h) => this.report(this.show_history()),
                 (true, key::j) => this.show_downloads(),
-                (true, key::d) => this.report(this.bookmark_page()),
+                (true, key::d) => this.report(this.toggle_bookmark()),
+                (true, key::O) => this.report(this.show_bookmarks()),
                 (true, key::p) => this.print_page(),
                 (true, key::plus | key::equal) => this.zoom(0.1),
                 (true, key::minus) => this.zoom(-0.1),
@@ -946,11 +1037,43 @@ impl Browser {
             self.window.close();
             return;
         }
+        self.remember_closed_tab(tab);
         self.tabs.borrow_mut().remove(index);
         self.notebook.remove_page(Some(index as u32));
+        self.show_bookmarks_bar();
         self.layout_toolbar(self.window.allocated_width());
         if let Some(index) = self.notebook.current_page() {
             self.update(index as usize, true);
+        }
+    }
+
+    /// Keeps the address of a web page being closed so Ctrl+Shift+T can bring it back.
+    fn remember_closed_tab(&self, tab: &Tab) {
+        let address = tab
+            .web_view()
+            .and_then(|view| view.uri().map(|uri| uri.to_string()))
+            .or_else(|| tab.saved.borrow().as_ref().map(|saved| saved.url.clone()));
+        if let Some(url) = address.as_deref().and_then(web_url) {
+            let mut closed = self.closed_tabs.borrow_mut();
+            closed.push(url.into());
+            if closed.len() > CLOSED_TAB_LIMIT {
+                closed.remove(0);
+            }
+        }
+    }
+
+    fn reopen_closed_tab(self: &Rc<Self>) {
+        let Some(url) = self.closed_tabs.borrow_mut().pop() else {
+            return;
+        };
+        self.add_tab(false);
+        self.navigate(&url);
+    }
+
+    #[cfg(feature = "embedded-chromium")]
+    fn toggle_dev_tools(&self) {
+        if let Some(view) = self.current().and_then(|tab| tab.web_view()) {
+            view.page.toggle_dev_tools();
         }
     }
 
@@ -1451,10 +1574,16 @@ impl Browser {
                         self.refresh(&tab);
                     }
                     Event::SiteIconChanged => self.refresh_suggestion_icons(),
+                    Event::Permission(request) => self.ask_permission(request),
+                    Event::ContextMenu(menu) => self.show_context_menu(menu, &view.widget),
+                    Event::Copy(text) => self.copy_text(&text),
+                    Event::Search(text) => self.search_web(&text),
                     Event::Open(url) => {
                         self.add_tab(false);
                         self.navigate(&url);
                     }
+                    // Lume's Windows-only features; these never reach the Linux window.
+                    Event::InsecureFallback(_) | Event::Notice(_) | Event::Password { .. } => {}
                     Event::Shortcut { key, modifiers } => {
                         let control = modifiers & Flags::EVENTFLAG_CONTROL_DOWN.0 as u32 != 0;
                         let shift = modifiers & Flags::EVENTFLAG_SHIFT_DOWN.0 as u32 != 0;
@@ -1462,6 +1591,10 @@ impl Browser {
                             (true, 0x46) => self.open_find(),
                             (false, 0x72) => self.find_step(!shift),
                             (true, 0x4c) => self.focus_address(),
+                            (true, 0x54) if shift => self.reopen_closed_tab(),
+                            (true, 0x44) => self.report(self.toggle_bookmark()),
+                            (true, 0x4f) => self.report(self.show_bookmarks()),
+                            (false, 0x7b) => view.page.toggle_dev_tools(),
                             (true, 0x54) => {
                                 self.add_tab(false);
                                 self.focus_address();
@@ -1557,6 +1690,7 @@ impl Browser {
             .filter(|view| view.is_loading() && options.enabled(Switch::Progress))
             .map_or(0.0, |view| view.estimated_load_progress());
         self.address.set_progress_fraction(progress);
+        self.update_star();
         let style = self.address.style_context();
         if progress > 0.0 {
             style.add_class("loading");
@@ -1755,6 +1889,7 @@ impl Browser {
             ("Show loading progress in the address bar", Switch::Progress),
             ("Use rounded corners around web pages", Switch::RoundedFrame),
             ("Show shortcuts on the new tab page", Switch::Shortcuts),
+            ("Show bookmarks bar", Switch::BookmarksBar),
             ("Use Brave ad blocking in new tabs", Switch::Blocking),
             #[cfg(not(feature = "embedded-chromium"))]
             (
@@ -1762,7 +1897,7 @@ impl Browser {
                 Switch::SaveMemory,
             ),
         ] {
-            if self.private && matches!(option, Switch::Shortcuts) {
+            if self.private && matches!(option, Switch::Shortcuts | Switch::BookmarksBar) {
                 continue;
             }
             let control = gtk::Switch::new();
@@ -1812,6 +1947,20 @@ impl Browser {
             }
         });
         appearance.add(&setting("Restore default settings", &reset));
+        #[cfg(feature = "embedded-chromium")]
+        if !self.private {
+            let manage = gtk::Button::with_label("Manage…");
+            let this = Rc::downgrade(self);
+            manage.connect_clicked(move |_| {
+                if let Some(this) = this.upgrade() {
+                    this.show_site_permissions();
+                }
+            });
+            panel.add(&setting(
+                "Site permissions: camera, microphone, location, and notifications",
+                &manage,
+            ));
+        }
         if !self.private {
             let import = control("Open", IMPORT_DETAIL);
             let this = Rc::downgrade(self);
@@ -1832,6 +1981,14 @@ impl Browser {
                     }
                 }
             });
+            let manage = gtk::Button::with_label("Manage…");
+            let this = Rc::downgrade(self);
+            manage.connect_clicked(move |_| {
+                if let Some(this) = this.upgrade() {
+                    this.report(this.show_bookmarks());
+                }
+            });
+            panel.add(&setting("Bookmarks", &manage));
             panel.add(&setting("Import browser data", &import));
             for (label, bookmarks) in [("Imported bookmarks", true), ("Imported history", false)] {
                 let view = gtk::Button::with_label("Open");
@@ -2122,6 +2279,7 @@ impl Browser {
             tab.frame.set_margin_bottom(margin);
             tab.outline.queue_draw();
         }
+        self.show_bookmarks_bar();
         self.layout_toolbar(self.window.allocated_width());
         if let Some(index) = self.notebook.current_page() {
             self.update(index as usize, false);
@@ -2195,23 +2353,6 @@ impl Browser {
         for tab in self.tabs.borrow().iter() {
             self.rebuild_home(tab);
         }
-    }
-
-    fn bookmark_page(self: &Rc<Self>) -> Result<()> {
-        if self.private {
-            return Ok(());
-        }
-        if let Some(tab) = self.current()
-            && let Some(view) = tab.web_view()
-            && let Some(url) = view.uri().and_then(|uri| web_url(&uri))
-        {
-            let name = view
-                .title()
-                .map(|title| title.to_string())
-                .unwrap_or_else(|| url.to_string());
-            self.edit_shortcut(Some(Shortcut { name, url }))?;
-        }
-        Ok(())
     }
 
     fn edit_shortcut(self: &Rc<Self>, initial: Option<Shortcut>) -> Result<()> {
@@ -2612,13 +2753,23 @@ fn icon_surface(
     size: i32,
     scale: i32,
 ) -> Result<cairo::ImageSurface, cairo::Error> {
+    styled_icon_surface(paths, size, scale, (0.91, 0.92, 0.92), false)
+}
+
+fn styled_icon_surface(
+    paths: &[BezPath],
+    size: i32,
+    scale: i32,
+    (red, green, blue): (f64, f64, f64),
+    filled: bool,
+) -> Result<cairo::ImageSurface, cairo::Error> {
     let pixels = size * scale;
     let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, pixels, pixels)?;
     surface.set_device_scale(f64::from(scale), f64::from(scale));
     let context = cairo::Context::new(&surface)?;
     let units = f64::from(size) / 24.0;
     context.scale(units, units);
-    context.set_source_rgb(0.91, 0.92, 0.92);
+    context.set_source_rgb(red, green, blue);
     context.set_line_width(1.9);
     context.set_line_cap(cairo::LineCap::Round);
     context.set_line_join(cairo::LineJoin::Round);
@@ -2653,9 +2804,14 @@ fn icon_surface(
             };
         }
     }
+    if filled {
+        context.fill_preserve()?;
+    }
     context.stroke()?;
     Ok(surface)
 }
+
+const CLOSED_TAB_LIMIT: usize = 25;
 
 fn setting(title: &str, control: &impl IsA<gtk::Widget>) -> gtk::Box {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);

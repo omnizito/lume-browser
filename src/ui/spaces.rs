@@ -131,13 +131,18 @@ impl App {
                     .and_then(|page| web_url(&page.source()))
                     .map(Into::into)
                     .or_else(|| tab.split_url.clone()),
+                pinned: tab.pinned,
             })
             .collect();
         let active = self.tabs[..self.active]
             .iter()
             .filter(|tab| !tab.settings)
             .count();
-        Session { tabs, active }
+        Session {
+            tabs,
+            active,
+            workspace: None,
+        }
     }
 
     pub(super) fn save_current_workspace(&self) -> Result<()> {
@@ -195,18 +200,9 @@ impl App {
 
     fn switch_workspace(&mut self, name: String, session: Session) -> Result<()> {
         self.leave_active();
-        let mut tabs = Vec::new();
-        for saved in &session.tabs {
-            let mut tab = Tab::new(self.next_id);
-            self.next_id += 1;
-            tab.protection = self.preferences.options.enabled(Switch::Blocking);
-            tab.url.clone_from(&saved.url);
-            if !saved.title.is_empty() {
-                tab.title.clone_from(&saved.title);
-            }
-            tab.split_url.clone_from(&saved.split);
-            tabs.push(tab);
-        }
+        let mut tabs = self.tabs_from_session(&session);
+        tabs.sort_by_key(|tab| !tab.pinned);
+
         if tabs.is_empty() {
             let mut tab = Tab::new(self.next_id);
             self.next_id += 1;

@@ -4,8 +4,9 @@ use anyhow::{Context, Result};
 use cef::rc::Rc;
 use cef::{BrowserHost, ImplBrowser, ImplBrowserHost, ImplCookieManager, ImplRequestContext};
 use windows_sys::Win32::{
-    Foundation::HWND,
-    Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn},
+    Foundation::{HWND, POINT},
+    Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, MapWindowPoints, SetWindowRgn},
+    UI::HiDpi::GetDpiForWindow,
     UI::WindowsAndMessaging::{
         DestroyWindow, MoveWindow, SW_HIDE, SW_SHOWNA, SetParent, ShowWindow, WS_VISIBLE,
     },
@@ -50,7 +51,7 @@ impl Page {
         let parent = cef::sys::HWND(window.cast());
         let mut info = cef::WindowInfo::default().set_as_child(parent, &dimensions(bounds));
         info.style &= !WS_VISIBLE;
-        info.runtime_style = cef::RuntimeStyle::ALLOY;
+        info.runtime_style = chromium::runtime_style();
         let inner = chromium::Page::create(info, &mut context, enabled)?;
         let window = inner
             .browser
@@ -136,14 +137,33 @@ impl Page {
     }
 
     pub fn zoom(&self) -> f64 {
-        self.host()
-            .map_or(1.0, |host| 1.2_f64.powf(host.zoom_level()))
+        self.inner.zoom_factor()
     }
+    /// Zooms the page and remembers the zoom for its site.
     pub fn set_zoom(&self, value: f64) -> Result<()> {
-        if let Some(host) = self.host() {
-            host.set_zoom_level(value.clamp(0.25, 4.0).log(1.2));
-        }
+        self.inner.set_zoom_factor(value.clamp(0.25, 4.0));
         Ok(())
+    }
+    pub fn audible(&self) -> bool {
+        self.inner.audible()
+    }
+    pub fn muted(&self) -> bool {
+        self.inner.muted()
+    }
+    pub fn set_muted(&self, muted: bool) {
+        self.inner.set_muted(muted);
+    }
+    pub fn cookies(&self) -> u32 {
+        self.inner.state.cookies.load(Relaxed)
+    }
+    pub fn clear_site_data(&self) -> Result<()> {
+        self.inner.clear_site_data()
+    }
+    pub fn toggle_reader(&self) {
+        self.inner.toggle_reader();
+    }
+    pub fn picture_in_picture(&self) {
+        self.inner.picture_in_picture();
     }
 
     pub fn find(&self, text: &str, forward: bool, next: bool) {
@@ -154,6 +174,21 @@ impl Page {
     }
     pub fn find_result(&self) -> (u32, u32) {
         self.inner.find_result()
+    }
+
+    /// Converts a point in page coordinates to client coordinates of window.
+    pub fn client_point(&self, window: HWND, x: i32, y: i32) -> (i32, i32) {
+        let dpi = unsafe { GetDpiForWindow(self.window) }.max(96) as i32;
+        let mut point = POINT {
+            x: x * dpi / 96,
+            y: y * dpi / 96,
+        };
+        unsafe { MapWindowPoints(self.window, window, &mut point, 1) };
+        (point.x, point.y)
+    }
+
+    pub fn toggle_dev_tools(&self) {
+        self.inner.toggle_dev_tools();
     }
 
     pub fn print(&self) -> Result<()> {

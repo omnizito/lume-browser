@@ -209,6 +209,27 @@ impl Page {
         (0, 0)
     }
 
+    /// The legacy WebView2 build ships without developer tools.
+    pub fn toggle_dev_tools(&self) {}
+    // Features that need the bundled Chromium engine.
+    pub fn audible(&self) -> bool {
+        false
+    }
+    pub fn muted(&self) -> bool {
+        false
+    }
+    pub fn set_muted(&self, _muted: bool) {}
+    #[allow(dead_code)]
+    pub fn cookies(&self) -> u32 {
+        0
+    }
+    #[allow(dead_code)]
+    pub fn clear_site_data(&self) -> Result<()> {
+        anyhow::bail!("Clearing one site's data needs the Chromium build of Lume")
+    }
+    pub fn toggle_reader(&self) {}
+    pub fn picture_in_picture(&self) {}
+
     pub fn focus(&self) {
         let _ = self.view.focus();
     }
