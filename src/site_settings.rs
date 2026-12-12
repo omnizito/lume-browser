@@ -52,7 +52,7 @@ pub fn configure(directory: &Path) {
     }
 }
 
-/// Whether choices are kept: a normal Windows window called [configure].
+/// Whether choices are kept: a regular window called [configure].
 pub fn configured() -> bool {
     SITES.lock().is_ok_and(|sites| sites.file.is_some())
 }

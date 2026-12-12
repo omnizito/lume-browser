@@ -269,6 +269,8 @@ impl Browser {
                         && self.address.text().is_empty()
                 });
                 let moved = self.add_tab_with_saved(false, None);
+                moved.pinned.set(saved.pinned);
+                moved.update_badge();
                 if saved.url.is_empty() {
                     let draft = if source
                         .current()
@@ -335,7 +337,13 @@ impl Browser {
         Ok(())
     }
 
-    fn move_tab_position(&self, tab: &Rc<Tab>, from: usize, to: usize) {
+    pub(super) fn move_tab_position(&self, tab: &Rc<Tab>, from: usize, to: usize) {
+        let boundary = self.tabs.borrow().iter().filter(|t| t.pinned.get()).count();
+        let to = if tab.pinned.get() {
+            to.min(boundary.saturating_sub(1))
+        } else {
+            to.max(boundary)
+        };
         if from == to {
             return;
         }

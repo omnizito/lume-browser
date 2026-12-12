@@ -27,6 +27,29 @@ unsafe extern "C" {
     fn XFlush(display: *mut c_void) -> i32;
 }
 
+/// Keyring access can wait for an unlock prompt. Keep it off the GTK event loop.
+pub fn autofill(frame: cef::Frame, origin: String) {
+    use cef::{CefString, ImplFrame};
+    glib::MainContext::default().spawn_local(async move {
+        let site = origin.clone();
+        let Ok(Some((user, password))) =
+            gtk::gio::spawn_blocking(move || crate::passwords::login_for(&site)).await
+        else {
+            return;
+        };
+        if !chromium::passwords_enabled() || frame.is_valid() == 0 || frame.is_main() == 0 {
+            return;
+        }
+        let current = CefString::from(&frame.url()).to_string();
+        if crate::address::web_url(&current)
+            .is_some_and(|u| u.origin().ascii_serialization() == origin)
+        {
+            let fill = crate::page_scripts::password_fill(&origin, &user, &password);
+            frame.execute_java_script(Some(&CefString::from(fill.as_str())), None, 0);
+        }
+    });
+}
+
 pub struct View {
     pub widget: gtk::DrawingArea,
     pub page: chromium::Page,
@@ -59,7 +82,7 @@ impl View {
             height: widget.allocated_height().max(1),
         };
         let mut info = cef::WindowInfo::default().set_as_child(parent, &rect);
-        info.runtime_style = cef::RuntimeStyle::ALLOY;
+        info.runtime_style = crate::chromium::runtime_style();
         let page = chromium::Page::create(info, &mut context, enabled)?;
         let native = page
             .browser
@@ -142,15 +165,10 @@ impl View {
         }
     }
     pub fn zoom_level(&self) -> f64 {
-        self.page
-            .browser
-            .host()
-            .map_or(1.0, |host| 1.2_f64.powf(host.zoom_level()))
+        self.page.zoom_factor()
     }
     pub fn set_zoom_level(&self, value: f64) {
-        if let Some(host) = self.page.browser.host() {
-            host.set_zoom_level(value.log(1.2));
-        }
+        self.page.set_zoom_factor(value);
     }
     pub fn set_protection(&self, enabled: bool) {
         self.page.state.enabled.store(enabled, Relaxed);

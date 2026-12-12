@@ -1,5 +1,6 @@
 use super::*;
 
+const EDIT: gtk::ResponseType = gtk::ResponseType::Other(3);
 const REMOVE: gtk::ResponseType = gtk::ResponseType::Other(2);
 
 /// The address bar star: outlined grey, or filled gold for a bookmarked page.
@@ -77,18 +78,81 @@ impl Browser {
         let Some((url, title)) = self.current_page() else {
             return Ok(());
         };
-        let (saved, _) = self.recent_store.toggle_bookmark(&url, &title)?;
-        self.set_bookmarks(saved.bookmarks);
-        Ok(())
+        let (saved, added) = self.recent_store.toggle_bookmark(&url, &title)?;
+        self.changed_bookmarks(saved, (!added).then_some(url.as_str()))
     }
 
     fn remove_bookmark(self: &Rc<Self>, url: &str) -> Result<()> {
         let saved = self.recent_store.remove_bookmark(url)?;
+        self.changed_bookmarks(saved, Some(url))
+    }
+
+    fn changed_bookmarks(
+        self: &Rc<Self>,
+        saved: import_data::Collections,
+        removed: Option<&str>,
+    ) -> Result<()> {
         self.set_bookmarks(saved.bookmarks);
+        #[cfg(feature = "embedded-chromium")]
+        {
+            if let Some(url) = removed {
+                crate::sync::record_removal(&self.data, url);
+            }
+            self.sync_now()?;
+        }
         Ok(())
     }
 
-    fn set_bookmarks(self: &Rc<Self>, bookmarks: Vec<import_data::Entry>) {
+    fn edit_bookmark(self: &Rc<Self>, url: &str) -> Result<()> {
+        let Some(entry) = self
+            .bookmarks
+            .borrow()
+            .iter()
+            .find(|e| e.url == url)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let d = gtk::Dialog::with_buttons(
+            Some("Edit bookmark"),
+            Some(&self.window),
+            gtk::DialogFlags::MODAL,
+            &[
+                ("Cancel", gtk::ResponseType::Cancel),
+                ("Save", gtk::ResponseType::Accept),
+            ],
+        );
+        d.content_area().set_border_width(14);
+        d.content_area().set_spacing(8);
+        let field = |label: &str, value: &str| {
+            let input = gtk::Entry::new();
+            input.set_text(value);
+            input.set_width_chars(40);
+            input.set_activates_default(true);
+            d.content_area().add(&setting(label, &input));
+            input
+        };
+        let name = field("Name", &entry.name);
+        let address = field("Address", url);
+        let folder = field("Folder", &entry.folder);
+        d.set_default_response(gtk::ResponseType::Accept);
+        d.show_all();
+        let response = d.run();
+        d.close();
+        if response == gtk::ResponseType::Accept {
+            let saved = self.recent_store.edit_bookmark(
+                url,
+                &name.text(),
+                &address.text(),
+                &folder.text(),
+            )?;
+            let removed = !saved.bookmarks.iter().any(|e| e.url == url);
+            self.changed_bookmarks(saved, removed.then_some(url))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_bookmarks(self: &Rc<Self>, bookmarks: Vec<import_data::Entry>) {
         self.bookmarks.replace(bookmarks);
         self.suggestion_sources.borrow_mut().take();
         self.refresh_bookmarks_bar();
@@ -140,40 +204,62 @@ impl Browser {
             self.bookmark_items.add(&hint);
         }
         let more = gtk::Menu::new();
+        let mut folders = std::collections::BTreeMap::new();
         for entry in &bookmarks {
-            let button = gtk::Button::new();
-            button.set_relief(gtk::ReliefStyle::None);
-            button.set_focus_on_click(false);
-            button.set_tooltip_text(Some(&format!("{}\n{}", entry.name, entry.url)));
-            let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            let icon = crate::site_icons::for_url(&entry.url)
-                .and_then(|bytes| site_pixbuf(&bytes))
-                .or_else(|| suggestion_glyph(Glyph::Globe));
-            content.add(&gtk::Image::from_pixbuf(icon.as_ref()));
-            let label = gtk::Label::new(Some(&entry.name));
-            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            label.set_max_width_chars(20);
-            content.add(&label);
-            button.add(&content);
-            let this = Rc::downgrade(self);
-            let url = entry.url.clone();
-            button.connect_clicked(move |_| {
-                if let Some(this) = this.upgrade() {
-                    this.navigate(&url);
-                }
-            });
-            let this = Rc::downgrade(self);
-            let url = entry.url.clone();
-            button.connect_button_press_event(move |_, event| {
-                if event.button() == 3
-                    && let Some(this) = this.upgrade()
-                {
-                    this.bookmark_menu(&url, event);
-                    return glib::Propagation::Stop;
-                }
-                glib::Propagation::Proceed
-            });
-            self.bookmark_items.add(&button);
+            if !entry.folder.is_empty() {
+                let menu = folders.entry(entry.folder.clone()).or_insert_with(|| {
+                    let menu = gtk::Menu::new();
+                    let folder = gtk::MenuButton::new();
+                    folder.set_label(&entry.folder);
+                    folder.set_popup(Some(&menu));
+                    self.bookmark_items.add(&folder);
+                    menu
+                });
+                let item = gtk::MenuItem::with_label(&entry.name);
+                let weak = Rc::downgrade(self);
+                let url = entry.url.clone();
+                item.connect_activate(move |_| {
+                    if let Some(b) = weak.upgrade() {
+                        b.navigate(&url)
+                    }
+                });
+                menu.append(&item);
+                item.show();
+            } else {
+                let button = gtk::Button::new();
+                button.set_relief(gtk::ReliefStyle::None);
+                button.set_focus_on_click(false);
+                button.set_tooltip_text(Some(&format!("{}\n{}", entry.name, entry.url)));
+                let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                let icon = crate::site_icons::for_url(&entry.url)
+                    .and_then(|bytes| site_pixbuf(&bytes))
+                    .or_else(|| suggestion_glyph(Glyph::Globe));
+                content.add(&gtk::Image::from_pixbuf(icon.as_ref()));
+                let label = gtk::Label::new(Some(&entry.name));
+                label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                label.set_max_width_chars(20);
+                content.add(&label);
+                button.add(&content);
+                let this = Rc::downgrade(self);
+                let url = entry.url.clone();
+                button.connect_clicked(move |_| {
+                    if let Some(this) = this.upgrade() {
+                        this.navigate(&url);
+                    }
+                });
+                let this = Rc::downgrade(self);
+                let url = entry.url.clone();
+                button.connect_button_press_event(move |_, event| {
+                    if event.button() == 3
+                        && let Some(this) = this.upgrade()
+                    {
+                        this.bookmark_menu(&url, event);
+                        return glib::Propagation::Stop;
+                    }
+                    glib::Propagation::Proceed
+                });
+                self.bookmark_items.add(&button);
+            }
 
             let item = gtk::MenuItem::with_label(&entry.name);
             let this = Rc::downgrade(self);
@@ -192,13 +278,19 @@ impl Browser {
 
     fn bookmark_menu(self: &Rc<Self>, url: &str, event: &gdk::EventButton) {
         let menu = gtk::Menu::new();
-        for (label, remove) in [("Open in new tab", false), ("Remove bookmark", true)] {
+        for (label, action) in [
+            ("Open in new tab", 0),
+            ("Edit bookmark", 1),
+            ("Remove bookmark", 2),
+        ] {
             let item = gtk::MenuItem::with_label(label);
             let this = Rc::downgrade(self);
             let url = url.to_owned();
             item.connect_activate(move |_| {
                 let Some(this) = this.upgrade() else { return };
-                if remove {
+                if action == 1 {
+                    this.report(this.edit_bookmark(&url));
+                } else if action == 2 {
                     this.report(this.remove_bookmark(&url));
                 } else {
                     this.add_tab(false);
@@ -226,6 +318,7 @@ impl Browser {
             gtk::DialogFlags::MODAL,
             &[("Close", gtk::ResponseType::Close)],
         );
+        dialog.add_button("Edit", EDIT);
         dialog.add_button("Remove", REMOVE);
         dialog.add_button("Open", gtk::ResponseType::Accept);
         dialog.set_default_size(710, 440);
@@ -235,10 +328,10 @@ impl Browser {
         empty.set_line_wrap(true);
         empty.set_margin_top(12);
         empty.set_margin_bottom(12);
-        let model = gtk::ListStore::new(&[String::static_type(); 2]);
+        let model = gtk::ListStore::new(&[String::static_type(); 3]);
         let list = gtk::TreeView::with_model(&model);
         list.set_search_column(0);
-        for (index, label) in ["Title", "Address"].into_iter().enumerate() {
+        for (index, label) in ["Title", "Address", "Folder"].into_iter().enumerate() {
             let column = gtk::TreeViewColumn::new();
             column.set_title(label);
             column.set_resizable(true);
@@ -264,7 +357,10 @@ impl Browser {
             model.clear();
             let bookmarks = self.bookmarks.borrow();
             for entry in bookmarks.iter() {
-                model.insert_with_values(None, &[(0, &entry.name), (1, &entry.url)]);
+                model.insert_with_values(
+                    None,
+                    &[(0, &entry.name), (1, &entry.url), (2, &entry.folder)],
+                );
             }
             empty.set_visible(bookmarks.is_empty());
             if let Some(first) = model.iter_first() {
@@ -283,13 +379,17 @@ impl Browser {
                     self.navigate(&url);
                     break Ok(());
                 }
+                (EDIT, Some(url)) => {
+                    self.report(self.edit_bookmark(&url));
+                    fill(&model);
+                }
                 (REMOVE, Some(url)) => {
                     if let Err(error) = self.remove_bookmark(&url) {
                         break Err(error);
                     }
                     fill(&model);
                 }
-                (gtk::ResponseType::Accept | REMOVE, None) => {}
+                (gtk::ResponseType::Accept | EDIT | REMOVE, None) => {}
                 _ => break Ok(()),
             }
         };

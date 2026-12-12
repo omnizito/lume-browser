@@ -13,7 +13,10 @@ use super::{Browser, Tab, WebView};
 impl Tab {
     pub(super) fn snapshot(&self) -> SavedTab {
         if let Some(saved) = self.saved.borrow().as_ref() {
-            return saved.clone();
+            return SavedTab {
+                pinned: self.pinned.get(),
+                ..saved.clone()
+            };
         }
         SavedTab {
             url: self
@@ -31,7 +34,7 @@ impl Tab {
                 .and_then(|url| web_url(&url))
                 .map(Into::into)
                 .or_else(|| self.split_url.borrow().clone()),
-            pinned: false,
+            pinned: self.pinned.get(),
         }
     }
 }
@@ -185,6 +188,10 @@ impl Browser {
                 view.show();
                 view
             };
+            #[cfg(feature = "embedded-chromium")]
+            if tab.web_view().is_some_and(|v| v.page.muted()) {
+                view.page.set_muted(true);
+            }
             tab.split.replace(Some(view));
         }
         if let Some(view) = tab.split.borrow().as_ref() {
@@ -207,6 +214,8 @@ impl Browser {
             }
             tab.split_url.take();
             tab.split_box.hide();
+            #[cfg(feature = "embedded-chromium")]
+            tab.update_badge();
             if let Some(view) = tab.web_view() {
                 view.grab_focus();
             }
@@ -226,6 +235,7 @@ impl Browser {
         for event in events {
             match event {
                 Event::Changed => {
+                    tab.update_badge();
                     if let Some(view) = tab.split.borrow().as_ref() {
                         view.show_when_ready();
                     }
@@ -242,8 +252,14 @@ impl Browser {
                     self.add_tab(false);
                     self.navigate(&url);
                 }
-                // Lume's Windows-only features; these never reach the Linux window.
-                Event::InsecureFallback(_) | Event::Notice(_) | Event::Password { .. } => {}
+
+                Event::InsecureFallback(url) => self.insecure_fallback(tab, true, &url),
+                Event::Notice(text) => self.import_message(&text, gtk::MessageType::Info),
+                Event::Password {
+                    origin,
+                    username,
+                    password,
+                } => self.report(self.offer_login(&origin, &username, &password)),
                 Event::Shortcut { key, modifiers } => {
                     if !self
                         .current()
@@ -254,6 +270,17 @@ impl Browser {
                     let control = modifiers & Flags::EVENTFLAG_CONTROL_DOWN.0 as u32 != 0;
                     let shift = modifiers & Flags::EVENTFLAG_SHIFT_DOWN.0 as u32 != 0;
                     match (control, key) {
+                        (true, 0x41) if shift => self.search_tabs(),
+                        (true, 0x30 | 0x60 | 0xbb | 0x6b | 0xbd | 0x6d) => {
+                            if let Some(view) = tab.split.borrow().as_ref() {
+                                let zoom = match key {
+                                    0x30 | 0x60 => 1.0,
+                                    0xbb | 0x6b => view.zoom_level() + 0.1,
+                                    _ => view.zoom_level() - 0.1,
+                                };
+                                view.set_zoom_level(zoom);
+                            }
+                        }
                         (true, 0x46) => self.open_find(),
                         (false, 0x72) => self.find_step(!shift),
                         (true, 0x4c) => self.focus_address(),
@@ -319,7 +346,7 @@ impl Browser {
         });
     }
 
-    fn workspace_session(&self) -> Session {
+    pub(super) fn workspace_session(&self) -> Session {
         let tabs = self.tabs.borrow();
         let active = self
             .notebook
@@ -417,7 +444,7 @@ impl Browser {
         Ok(())
     }
 
-    fn save_before_switching(&self) -> Result<()> {
+    pub(super) fn save_before_switching(&self) -> Result<()> {
         if self.workspace.borrow().is_some() {
             return self.save_current_workspace();
         }
@@ -428,7 +455,10 @@ impl Browser {
         Ok(())
     }
 
-    fn switch_workspace(self: &Rc<Self>, name: String, session: Session) {
+    pub(super) fn switch_workspace(self: &Rc<Self>, name: String, session: Session) {
+        self.restore_tabs(Some(name), session);
+    }
+    pub(super) fn restore_tabs(self: &Rc<Self>, name: Option<String>, session: Session) {
         self.switching_workspace.set(true);
         self.active_tab.borrow_mut().take();
         let old = std::mem::take(&mut *self.tabs.borrow_mut());
@@ -442,7 +472,7 @@ impl Browser {
         if self.tabs.borrow().is_empty() {
             self.add_tab(false);
         }
-        self.workspace.replace(Some(name));
+        self.workspace.replace(name);
         self.switching_workspace.set(false);
         let index = session.active.min(self.tabs.borrow().len() - 1) as u32;
         self.notebook.set_current_page(Some(index));

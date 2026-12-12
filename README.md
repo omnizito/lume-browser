@@ -36,6 +36,15 @@ chmod +x Lume-x86_64.AppImage
 
 On systems without FUSE, run `./Lume-x86_64.AppImage --appimage-extract-and-run`. Lume stores its profile and settings under `${XDG_DATA_HOME:-$HOME/.local/share}/lume`.
 
+### Linux Chromium features in this source tree
+
+- Press **Ctrl+Shift+A** or type `@tabs ` to search open tabs and saved workspaces. Right-click a tab to pin or mute it. **Ctrl+Shift+T** reopens a closed page.
+- In **Settings**, enable session restore to reopen the last window. Background tabs load on selection. Optional suspension skips pinned, playing, muted, split and excluded tabs after 30 minutes of inactivity.
+- Use **Ctrl+D** to bookmark a page and **Ctrl+Shift+O** to edit names, addresses and folders. Optional folder sync shares readable JSON files containing bookmarks and browsing history. Choose a trusted folder.
+- The shield shows cookie counts, site data controls, zoom reset and exceptions. Settings include HTTPS upgrades, clearing data on exit and site permissions. **Ctrl+0** resets zoom.
+- The menu includes Reader mode, Picture in Picture and developer tools (**F12**). Chrome extensions are experimental and require a restart after enabling them. Update checks open GitHub releases for manual installation.
+- Password saving and HTTPS autofill require `/usr/bin/secret-tool` (Debian package `libsecret-tools`), GNU `timeout` and an unlocked Secret Service keyring in the desktop session. The profile stores site names, usernames and keyring references. Passwords stay out of folder sync.
+
 ## Browser features
 
 - **Search from the address bar.** Choose DuckDuckGo, Google, Brave Search, Bing, or Ecosia in Settings. DuckDuckGo is the default.

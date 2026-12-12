@@ -1,5 +1,5 @@
 //! Saved sign-ins. `passwords.json` lists each site and username; the passwords themselves are
-//! encrypted for the signed-in user with DPAPI. Windows only.
+//! protected by Windows DPAPI or the Linux desktop Secret Service.
 
 use std::{
     fs,
@@ -16,7 +16,7 @@ use crate::search::save_preference;
 pub struct Login {
     pub origin: String,
     pub username: String,
-    /// The DPAPI-encrypted password in hexadecimal.
+    /// DPAPI ciphertext on Windows, an opaque keyring reference on Linux.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     secret: String,
     /// The user chose "Never" for this site: Lume stops offering to save.
@@ -50,7 +50,7 @@ fn store(logins: &[Login]) -> Result<()> {
     Ok(())
 }
 
-/// Whether passwords can be saved here: a normal Windows window.
+/// Whether passwords can be saved here: a regular profile with a supported secure store.
 pub fn available() -> bool {
     file().is_some() && keyring::available()
 }
@@ -92,6 +92,11 @@ pub fn should_offer(origin: &str, username: &str, password: &str) -> bool {
 
 pub fn save(origin: &str, username: &str, password: &str) -> Result<()> {
     let mut logins = load();
+    #[cfg(target_os = "linux")]
+    let previous = logins
+        .iter()
+        .find(|l| l.origin == origin && l.username == username && !l.never)
+        .cloned();
     logins.retain(|login| !(login.origin == origin && (login.username == username || login.never)));
     let mut login = Login {
         origin: origin.to_owned(),
@@ -101,7 +106,14 @@ pub fn save(origin: &str, username: &str, password: &str) -> Result<()> {
     };
     keyring::write(&mut login, password)?;
     logins.push(login);
-    store(&logins)
+    let result = store(&logins);
+    #[cfg(target_os = "linux")]
+    if result.is_err() {
+        let _ = keyring::delete(logins.last().unwrap());
+    } else if let Some(old) = previous {
+        keyring::delete(&old)?;
+    }
+    result
 }
 
 pub fn never_save(origin: &str) -> Result<()> {
@@ -129,6 +141,9 @@ pub fn remove(origin: &str, username: &str) -> Result<()> {
         .iter()
         .find(|login| login.origin == origin && login.username == username)
     {
+        #[cfg(target_os = "linux")]
+        keyring::delete(login)?;
+        #[cfg(not(target_os = "linux"))]
         keyring::delete(login);
     }
     logins.retain(|login| !(login.origin == origin && login.username == username));
@@ -227,7 +242,11 @@ mod keyring {
 }
 
 /// Saving passwords is a Windows feature; the Linux build never offers it.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+#[path = "linux_keyring.rs"]
+mod keyring;
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod keyring {
     use super::*;
 

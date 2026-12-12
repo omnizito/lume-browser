@@ -1112,6 +1112,14 @@ wrap_load_handler! {
         fn on_load_end(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, _status: i32) {
             let Some(frame) = frame else { return };
             let url = CefString::from(&frame.url()).to_string();
+            // GTK keeps the native child hidden until the main document is ready.
+            // Internal documents skip the web-only scripts and cookie handling below.
+            #[cfg(target_os = "linux")]
+            if frame.is_main() != 0 && (internal_page(&url) || url.starts_with("view-source:")) {
+                self.state.ready.store(true, Relaxed);
+                self.state.post(Event::Changed);
+                return;
+            }
             let Some(address) = web_url(&url) else { return };
             frame.execute_java_script(Some(&CefString::from(page_scripts::AUDIO)), None, 0);
             if frame.is_main() == 0 {
@@ -1127,6 +1135,9 @@ wrap_load_handler! {
                 let capture = page_scripts::password_capture(&self.state.token);
                 frame.execute_java_script(Some(&CefString::from(capture.as_str())), None, 0);
                 let origin = address.origin().ascii_serialization();
+                #[cfg(target_os = "linux")]
+                crate::chromium_linux::autofill(frame.clone(), origin);
+                #[cfg(not(target_os = "linux"))]
                 if let Some((username, password)) = crate::passwords::login_for(&origin) {
                     let fill = page_scripts::password_fill(&origin, &username, &password);
                     frame.execute_java_script(Some(&CefString::from(fill.as_str())), None, 0);
@@ -1260,6 +1271,7 @@ wrap_keyboard_handler! {
             // Find in page: Ctrl+F opens the bar, F3 / Shift+F3 step through matches.
             let find = (ctrl && key == 0x46) || key == 0x72;
             if (ctrl && matches!(key, 0x09 | 0x2e | 0x4c | 0x54 | 0x57 | 0x4e | 0x48 | 0x4a | 0x50 | 0x52 | 0xbc | 0x44))
+                || (cfg!(target_os = "linux") && ctrl && matches!(key, 0x30 | 0x60 | 0xbb | 0x6b | 0xbd | 0x6d))
                 || (ctrl && shift && matches!(key, 0x4f | 0x41))
                 || (alt && matches!(key, 0x25 | 0x27))
                 || matches!(key, 0x74 | 0x7a | 0x7b)
@@ -1626,6 +1638,11 @@ pub fn allow_http(url: &str) {
     {
         allowed.insert(host);
     }
+}
+
+#[cfg(target_os = "linux")]
+pub fn passwords_enabled() -> bool {
+    PASSWORDS.load(Relaxed)
 }
 
 pub fn set_passwords(enabled: bool) {

@@ -176,7 +176,7 @@ impl Browser {
         });
     }
 
-    fn suspend_tab(&self, tab: &Rc<Tab>) {
+    pub(super) fn suspend_tab(&self, tab: &Rc<Tab>) {
         if self
             .current()
             .is_some_and(|active| Rc::ptr_eq(&active, tab))

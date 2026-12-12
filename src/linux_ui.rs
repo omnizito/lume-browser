@@ -44,6 +44,9 @@ mod downloads_panel;
 #[path = "linux_drag.rs"]
 mod drag;
 #[cfg(feature = "embedded-chromium")]
+#[path = "linux_extras.rs"]
+mod extras;
+#[cfg(feature = "embedded-chromium")]
 #[path = "linux_find.rs"]
 mod find_bar;
 #[path = "linux_history.rs"]
@@ -118,6 +121,14 @@ pub fn run() -> Result<()> {
     if !private {
         // Private windows remember no site permissions: every request asks again.
         crate::site_permissions::configure(&data);
+        #[cfg(feature = "embedded-chromium")]
+        {
+            crate::site_settings::configure(&data);
+            crate::passwords::configure(&data);
+            crate::chromium::set_extensions(
+                Preferences::load(&data).options.enabled(Switch::Extensions),
+            );
+        }
     }
     #[cfg(not(feature = "embedded-chromium"))]
     let cache = data_path("XDG_CACHE_HOME");
@@ -157,11 +168,17 @@ pub fn run() -> Result<()> {
         let browser = Browser::new(app, &data, &cache, &extension, private);
         #[cfg(feature = "embedded-chromium")]
         let browser = Browser::new(app, &data, private);
-        browser.add_tab(false);
+        #[cfg(feature = "embedded-chromium")]
+        let restored = browser.start_session();
+        #[cfg(not(feature = "embedded-chromium"))]
+        let restored = false;
+        if !restored || startup.is_some() {
+            browser.add_tab(false);
+        }
         browser.window.show_all();
         if let Some(url) = &startup {
             browser.navigate(url.as_str());
-        } else {
+        } else if !restored {
             browser.focus_address();
         }
         #[cfg(feature = "embedded-chromium")]
@@ -187,6 +204,11 @@ pub fn show_error(message: &str) {
 }
 
 struct Tab {
+    pinned: Cell<bool>,
+    #[cfg(feature = "embedded-chromium")]
+    badge: gtk::Button,
+    #[cfg(feature = "embedded-chromium")]
+    last_active: Cell<std::time::Instant>,
     page: gtk::Box,
     frame: gtk::Overlay,
     outline: gtk::DrawingArea,
@@ -381,7 +403,7 @@ impl Browser {
         address.set_icon_activatable(gtk::EntryIconPosition::Primary, false);
         address.style_context().add_class("address");
         address.set_placeholder_text(Some("Search or enter an address"));
-        let shield = control("Protection", "Toggle ad blocking for this tab");
+        let shield = control("Protection", "Protection and site settings");
         shield.style_context().add_class("shield");
         let menu = gtk::MenuButton::builder()
             .image(&icon_image(Glyph::Menu, "open-menu-symbolic"))
@@ -607,7 +629,15 @@ impl Browser {
                 }
             });
         }
-        popover.add(&actions);
+        #[cfg(feature = "embedded-chromium")]
+        browser.extra_menu(&actions, &popover);
+        let menu_scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+        menu_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        menu_scroll.set_max_content_height(480);
+        menu_scroll.set_propagate_natural_height(true);
+        menu_scroll.add(&actions);
+        popover.add(&menu_scroll);
+        menu_scroll.show_all();
         actions.show_all();
         menu.set_popover(Some(&popover));
         browser.connect_controls(&plus);
@@ -616,11 +646,15 @@ impl Browser {
         browser.connect_tab_drop();
         let this = Rc::downgrade(&browser);
         browser.window.connect_delete_event(move |_, _| {
-            if let Some(this) = this.upgrade()
-                && let Err(error) = this.save_current_workspace()
-            {
-                this.report(Err(error));
-                return glib::Propagation::Stop;
+            if let Some(this) = this.upgrade() {
+                if let Err(error) = this.save_on_close() {
+                    this.report(Err(error));
+                    return glib::Propagation::Stop;
+                }
+                #[cfg(feature = "embedded-chromium")]
+                if this.close_pages() {
+                    return glib::Propagation::Stop;
+                }
             }
             glib::Propagation::Proceed
         });
@@ -652,6 +686,7 @@ impl Browser {
                 glib::ControlFlow::Continue
             });
             browser.connect_find();
+            browser.connect_extras();
         }
         browser.apply_appearance();
         if !private {
@@ -743,6 +778,10 @@ impl Browser {
                 if this.switching_workspace.get() {
                     return;
                 }
+                #[cfg(feature = "embedded-chromium")]
+                if let Some(previous) = this.active_tab.borrow().as_ref() {
+                    previous.last_active.set(std::time::Instant::now());
+                }
                 if let Some(previous) = this.active_tab.borrow_mut().take()
                     && previous.view.borrow().is_none()
                     && previous.saved.borrow().is_none()
@@ -807,6 +846,9 @@ impl Browser {
         let this = Rc::downgrade(self);
         self.shield.connect_clicked(move |_| {
             if let Some(this) = this.upgrade() {
+                #[cfg(feature = "embedded-chromium")]
+                this.site_menu();
+                #[cfg(not(feature = "embedded-chromium"))]
                 this.toggle();
             }
         });
@@ -837,6 +879,8 @@ impl Browser {
                 return glib::Propagation::Stop;
             }
             match (ctrl, event.keyval()) {
+                #[cfg(feature = "embedded-chromium")]
+                (true, key::A) if shift => this.search_tabs(),
                 #[cfg(feature = "embedded-chromium")]
                 (true, key::f) => this.open_find(),
                 #[cfg(feature = "embedded-chromium")]
@@ -968,7 +1012,20 @@ impl Browser {
             }
             glib::Propagation::Proceed
         });
+        #[cfg(feature = "embedded-chromium")]
+        let badge = gtk::Button::new();
+        #[cfg(feature = "embedded-chromium")]
+        {
+            badge.set_no_show_all(true);
+            badge.set_relief(gtk::ReliefStyle::None);
+            header.pack_start(&badge, false, false, 0);
+        }
         let tab = Rc::new(Tab {
+            pinned: Cell::new(saved.as_ref().is_some_and(|s| s.pinned)),
+            #[cfg(feature = "embedded-chromium")]
+            badge,
+            #[cfg(feature = "embedded-chromium")]
+            last_active: Cell::new(std::time::Instant::now()),
             page,
             frame,
             outline,
@@ -992,6 +1049,7 @@ impl Browser {
         #[cfg(feature = "embedded-chromium")]
         if !settings {
             self.connect_tab_drag(&tab, &grab);
+            self.connect_tab_menu(&tab, &grab);
         }
         let tab_ref = Rc::downgrade(&tab);
         close.connect_clicked(move |_| {
@@ -1077,6 +1135,42 @@ impl Browser {
         }
     }
 
+    // Keep the X11 parents alive until Chromium has processed close_browser.
+    #[cfg(feature = "embedded-chromium")]
+    fn close_pages(&self) -> bool {
+        use cef::ImplBrowser;
+        let mut pages = Vec::new();
+        for tab in self.tabs.borrow().iter() {
+            if let Some(view) = tab.view.take() {
+                pages.push(view.page.browser.clone());
+            }
+            if let Some(view) = tab.split.take() {
+                pages.push(view.page.browser.clone());
+            }
+        }
+        if pages.is_empty() {
+            return false;
+        }
+        self.window.hide();
+        let window = self.window.clone();
+        glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
+            pages.retain(|p| p.is_valid() != 0);
+            if !pages.is_empty() {
+                return glib::ControlFlow::Continue;
+            }
+            // All native children have closed and no more callbacks need this window.
+            unsafe { window.destroy() };
+            glib::ControlFlow::Break
+        });
+        true
+    }
+
+    fn save_on_close(self: &Rc<Self>) -> Result<()> {
+        self.save_current_workspace()?;
+        #[cfg(feature = "embedded-chromium")]
+        self.finish_session()?;
+        Ok(())
+    }
     fn close_current(self: &Rc<Self>) {
         if let Some(tab) = self.current() {
             self.close_tab(&tab);
@@ -1118,10 +1212,15 @@ impl Browser {
                 return glib::Propagation::Stop;
             };
             let switch = model.value(item, 4).get::<bool>().unwrap_or(false);
+            let search = this.upgrade().is_some_and(|b| {
+                b.address
+                    .text()
+                    .starts_with(crate::address_suggestions::TAB_SEARCH.trim_end())
+            });
             let this = this.clone();
             glib::idle_add_local_once(move || {
                 if let Some(this) = this.upgrade() {
-                    this.open_address_suggestion(&url, switch);
+                    this.open_address_suggestion(&url, switch, search);
                 }
             });
             glib::Propagation::Stop
@@ -1170,6 +1269,38 @@ impl Browser {
         });
     }
 
+    fn tab_matches(&self, input: &str) -> Option<Vec<crate::address_suggestions::Suggestion>> {
+        use crate::address_suggestions::{TAB_SEARCH, tab_search};
+        if !input.starts_with(TAB_SEARCH.trim_end()) {
+            return None;
+        }
+        let current = self.notebook.current_page();
+        let tabs = self.tabs.borrow();
+        let open = tabs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i as u32) != current)
+            .map(|(_, t)| {
+                let tab = t.snapshot();
+                (tab.title, tab.url)
+            });
+        let saved = if self.private {
+            Vec::new()
+        } else {
+            self.workspaces.load().unwrap_or_default()
+        };
+        let saved = saved
+            .into_iter()
+            .filter(|w| self.workspace.borrow().as_ref() != Some(&w.name))
+            .flat_map(|w| {
+                w.session
+                    .tabs
+                    .into_iter()
+                    .map(move |t| (w.name.clone(), t.title, t.url))
+            });
+        tab_search(input, open, saved)
+    }
+
     fn suggest_address(&self) {
         self.suggestion_rows.clear();
         let input = self.address.text();
@@ -1181,44 +1312,50 @@ impl Browser {
                 .remove_class("suggestions-open");
             return;
         }
-        let mut sources = self.suggestion_sources.borrow_mut();
-        let sources = sources.get_or_insert_with(|| {
-            if self.private {
-                Sources::default()
+        let matches = self.tab_matches(&input);
+        let searching = matches.is_some();
+        let mut items = matches.unwrap_or_else(|| {
+            let mut sources = self.suggestion_sources.borrow_mut();
+            let sources = sources.get_or_insert_with(|| {
+                if self.private {
+                    Sources::default()
+                } else {
+                    Sources::load(&self.import_store, &self.recent_store)
+                }
+            });
+            let shortcuts = self.shortcuts.borrow();
+            let links = if self.private {
+                &[][..]
             } else {
-                Sources::load(&self.import_store, &self.recent_store)
-            }
+                &shortcuts.entries
+            };
+            let mut items = sources.suggest(&input, self.search.borrow().engine, links);
+            let current = self.notebook.current_page().map(|index| index as usize);
+            add_open_tabs(
+                &mut items,
+                &input,
+                self.tabs
+                    .borrow()
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| Some(*index) != current)
+                    .filter_map(|(_, tab)| {
+                        Some((
+                            tab.label.text().to_string(),
+                            tab.web_view()?.uri()?.to_string(),
+                        ))
+                    }),
+            );
+            items
         });
-        let shortcuts = self.shortcuts.borrow();
-        let links = if self.private {
-            &[][..]
-        } else {
-            &shortcuts.entries
-        };
-        let mut items = sources.suggest(&input, self.search.borrow().engine, links);
-        let current = self.notebook.current_page().map(|index| index as usize);
-        add_open_tabs(
-            &mut items,
-            &input,
-            self.tabs
-                .borrow()
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| Some(*index) != current)
-                .filter_map(|(_, tab)| {
-                    Some((
-                        tab.label.text().to_string(),
-                        tab.web_view()?.uri()?.to_string(),
-                    ))
-                }),
-        );
-        let at_end = self.address.selection_bounds().is_none()
+        let at_end = !searching
+            && self.address.selection_bounds().is_none()
             && self.address.position() as usize == input.chars().count();
         self.inline_address
             .borrow_mut()
             .update(&input, &items, at_end);
         self.refresh_address_icon();
-        if !has_matches(&items) {
+        if !searching && !has_matches(&items) {
             self.address
                 .style_context()
                 .remove_class("suggestions-open");
@@ -1317,7 +1454,10 @@ impl Browser {
         }
     }
 
-    fn open_address_suggestion(self: &Rc<Self>, url: &str, switch: bool) {
+    fn open_address_suggestion(self: &Rc<Self>, url: &str, switch: bool, search: bool) {
+        if url.is_empty() {
+            return;
+        }
         if switch {
             let current = self.notebook.current_page();
             let target = self
@@ -1327,10 +1467,7 @@ impl Browser {
                 .enumerate()
                 .find_map(|(index, tab)| {
                     let index = index as u32;
-                    let matches = tab
-                        .web_view()
-                        .and_then(|view| view.uri())
-                        .is_some_and(|uri| uri.as_str() == url);
+                    let matches = tab.snapshot().url == url;
                     (Some(index) != current && matches).then_some(index)
                 });
             if let Some(target) = target {
@@ -1342,6 +1479,9 @@ impl Browser {
                 }
                 return;
             }
+        }
+        if search {
+            self.add_tab(false);
         }
         self.navigate(url);
     }
@@ -1374,9 +1514,19 @@ impl Browser {
     }
 
     fn submit(self: &Rc<Self>, input: &str) {
+        if let Some(matches) = self.tab_matches(input) {
+            if let Some(best) = matches.first() {
+                self.open_address_suggestion(&best.url, best.kind == Kind::OpenTab, true);
+            }
+            return;
+        }
         match input.trim().trim_end_matches('/') {
             "lume://settings" => return self.open_settings(),
             crate::history::PAGE_URL => return self.open_history(),
+            #[cfg(feature = "embedded-chromium")]
+            crate::chromium::EXTENSIONS_PAGE if crate::chromium::extensions_enabled() => {
+                return self.navigate(crate::chromium::EXTENSIONS_PAGE);
+            }
             _ => {}
         }
         let target = interpret_address(input, self.search.borrow().engine);
@@ -1555,6 +1705,7 @@ impl Browser {
             for event in view.page.state.take_events() {
                 match event {
                     Event::Changed => {
+                        tab.update_badge();
                         tab.blocked.set(
                             view.page
                                 .state
@@ -1582,12 +1733,22 @@ impl Browser {
                         self.add_tab(false);
                         self.navigate(&url);
                     }
-                    // Lume's Windows-only features; these never reach the Linux window.
-                    Event::InsecureFallback(_) | Event::Notice(_) | Event::Password { .. } => {}
+
+                    Event::InsecureFallback(url) => self.insecure_fallback(&tab, false, &url),
+                    Event::Notice(text) => self.import_message(&text, gtk::MessageType::Info),
+                    Event::Password {
+                        origin,
+                        username,
+                        password,
+                    } => self.report(self.offer_login(&origin, &username, &password)),
                     Event::Shortcut { key, modifiers } => {
                         let control = modifiers & Flags::EVENTFLAG_CONTROL_DOWN.0 as u32 != 0;
                         let shift = modifiers & Flags::EVENTFLAG_SHIFT_DOWN.0 as u32 != 0;
                         match (control, key) {
+                            (true, 0x41) if shift => self.search_tabs(),
+                            (true, 0x30 | 0x60) => self.zoom(0.0),
+                            (true, 0xbb | 0x6b) => self.zoom(0.1),
+                            (true, 0xbd | 0x6d) => self.zoom(-0.1),
                             (true, 0x46) => self.open_find(),
                             (false, 0x72) => self.find_step(!shift),
                             (true, 0x4c) => self.focus_address(),
@@ -2003,6 +2164,10 @@ impl Browser {
                 panel.add(&setting(label, &view));
             }
         }
+        #[cfg(feature = "embedded-chromium")]
+        if !self.private {
+            self.extra_settings(&panel);
+        }
         panel.add(&appearance);
         scroll.add(&panel);
         tab.page.pack_start(&scroll, true, true, 0);
@@ -2243,6 +2408,8 @@ impl Browser {
     fn save_options(&self, next: Options) -> Result<()> {
         self.preferences.borrow_mut().save(next)?;
         self.apply_appearance();
+        #[cfg(feature = "embedded-chromium")]
+        self.apply_engine_options();
         Ok(())
     }
 
